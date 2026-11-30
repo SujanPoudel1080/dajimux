@@ -2,12 +2,12 @@ package client
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"os/signal"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -32,6 +32,8 @@ type Client struct {
 	Config            *config.Config
 	conn              net.Conn
 	inputHandler      *InputHandler
+	mouseHandler      *MouseHandler
+	dispatcher        *ActionDispatcher
 	palette           *Palette
 	paletteView       *PaletteOverlay
 	helpModal         *HelpModal
@@ -78,6 +80,8 @@ func NewClientWithConfig(socketPath, sessionName string, cfg *config.Config) *Cl
 		SessionName:       sessionName,
 		Config:            cfg,
 		inputHandler:      handler,
+		mouseHandler:      NewMouseHandler(),
+		dispatcher:        NewActionDispatcher(),
 		palette:           NewPalette(),
 		paletteView:       NewPaletteOverlay(),
 		helpModal:         NewHelpModal(),
@@ -354,28 +358,16 @@ func (c *Client) readStdinLoop() error {
 
 		res := c.inputHandler.HandleKey(buf[:n])
 
-		c.mu.Lock()
-		activePaneID := c.lastState.ActivePaneID
-		c.mu.Unlock()
+		activePaneID := c.GetActivePaneID()
 
 		// Send undo bytes if required (e.g. backspace after double-tap space)
 		if len(res.UndoBytes) > 0 {
-			ip, _ := json.Marshal(protocol.InputPayload{Data: res.UndoBytes})
-			_ = protocol.WriteEnvelope(c.conn, protocol.Envelope{
-				Type:    protocol.MsgInput,
-				PaneID:  activePaneID,
-				Payload: ip,
-			})
+			c.SendInput(activePaneID, res.UndoBytes)
 		}
 
 		// Forward raw bytes if present on non-passthrough action (e.g. double-tap leader in prefix mode)
 		if len(res.RawForward) > 0 && res.Action != ActionPassThrough {
-			ip, _ := json.Marshal(protocol.InputPayload{Data: res.RawForward})
-			_ = protocol.WriteEnvelope(c.conn, protocol.Envelope{
-				Type:    protocol.MsgInput,
-				PaneID:  activePaneID,
-				Payload: ip,
-			})
+			c.SendInput(activePaneID, res.RawForward)
 		}
 
 		// Notify daemon of mode return (e.g. returning to INSERT after a prefix action)
@@ -385,168 +377,7 @@ func (c *Client) readStdinLoop() error {
 			})
 		}
 
-		switch res.Action {
-		case ActionPassThrough:
-			ip, _ := json.Marshal(protocol.InputPayload{Data: res.RawForward})
-			_ = protocol.WriteEnvelope(c.conn, protocol.Envelope{
-				Type:    protocol.MsgInput,
-				PaneID:  activePaneID,
-				Payload: ip,
-			})
-
-		case ActionModeChange:
-			c.sendAction(protocol.ActionModeChange, map[string]string{
-				"target": string(res.TargetMode),
-			})
-
-		case ActionNavLeft:
-			c.sendAction(protocol.ActionNavLeft, nil)
-		case ActionNavDown:
-			c.sendAction(protocol.ActionNavDown, nil)
-		case ActionNavUp:
-			c.sendAction(protocol.ActionNavUp, nil)
-		case ActionNavRight:
-			c.sendAction(protocol.ActionNavRight, nil)
-
-		case ActionSwapNext:
-			c.sendAction(protocol.ActionSwapNext, nil)
-		case ActionSwapLeft:
-			c.sendAction(protocol.ActionSwapLeft, nil)
-		case ActionSwapDown:
-			c.sendAction(protocol.ActionSwapDown, nil)
-		case ActionSwapUp:
-			c.sendAction(protocol.ActionSwapUp, nil)
-		case ActionSwapRight:
-			c.sendAction(protocol.ActionSwapRight, nil)
-
-		case ActionMoveToWorkspace:
-			c.sendAction(protocol.ActionMovePaneWS, map[string]string{
-				"workspace": fmt.Sprintf("%d", res.WorkspaceNum),
-			})
-
-		case ActionSplitHorizontal:
-			c.sendAction(protocol.ActionSplitH, nil)
-		case ActionSplitVertical:
-			c.sendAction(protocol.ActionSplitV, nil)
-		case ActionSplitAuto:
-			c.sendAction(protocol.ActionSplitAuto, nil)
-		case ActionCycleLayout:
-			c.sendAction(protocol.ActionCycleLayout, nil)
-		case ActionClosePane:
-			c.sendAction(protocol.ActionClosePane, nil)
-		case ActionToggleMonocle:
-			c.sendAction(protocol.ActionToggleMonocle, nil)
-		case ActionToggleHelp:
-			c.toggleHelpModal()
-
-		case ActionSwitchWorkspace:
-			c.sendAction(protocol.ActionSwitchWorkspace, map[string]string{
-				"workspace": fmt.Sprintf("%d", res.WorkspaceNum),
-			})
-
-		case ActionResizeDelta:
-			c.sendAction(protocol.ActionResizeDelta, map[string]string{
-				"delta": fmt.Sprintf("%.2f", res.ResizeDelta),
-			})
-
-		case ActionOpenPalette:
-			c.palette = NewPaletteWithWorkspaces(c.lastState.TotalWorkspaces)
-			c.renderPalette()
-
-		case ActionClosePalette:
-			c.closePalette()
-
-		case ActionPaletteType:
-			if c.palette != nil && len(res.RawForward) > 0 {
-				c.palette.TypeChar(rune(res.RawForward[0]))
-				c.renderPalette()
-			}
-
-		case ActionPaletteBackspace:
-			if c.palette != nil {
-				c.palette.Backspace()
-				c.renderPalette()
-			}
-
-		case ActionPaletteDown:
-			if c.palette != nil {
-				items := c.palette.Filter()
-				c.palette.MoveDown(len(items))
-				c.renderPalette()
-			}
-
-		case ActionPaletteUp:
-			if c.palette != nil {
-				items := c.palette.Filter()
-				c.palette.MoveUp(len(items))
-				c.renderPalette()
-			}
-
-		case ActionExecutePalette:
-			if c.palette != nil {
-				items := c.palette.Filter()
-				if len(items) > 0 && c.palette.SelectedIndex < len(items) {
-					selected := items[c.palette.SelectedIndex]
-					c.executePaletteItem(selected)
-				}
-				c.closePalette()
-			}
-
-		case ActionEnterScrollback:
-			c.enterScrollback()
-
-		case ActionExitScrollback:
-			c.exitScrollback()
-
-		case ActionScrollUp:
-			c.mu.Lock()
-			c.scrollback.ScrollUp(1, c.rows)
-			c.mu.Unlock()
-			c.renderScrollback()
-
-		case ActionScrollDown:
-			c.mu.Lock()
-			c.scrollback.ScrollDown(1)
-			c.mu.Unlock()
-			c.renderScrollback()
-
-		case ActionScrollPageUp:
-			c.mu.Lock()
-			c.scrollback.ScrollUp(15, c.rows)
-			c.mu.Unlock()
-			c.renderScrollback()
-
-		case ActionScrollPageDown:
-			c.mu.Lock()
-			c.scrollback.ScrollDown(15)
-			c.mu.Unlock()
-			c.renderScrollback()
-
-		case ActionScrollTop:
-			c.mu.Lock()
-			c.scrollback.ScrollTop(c.rows)
-			c.mu.Unlock()
-			c.renderScrollback()
-
-		case ActionScrollBottom:
-			c.mu.Lock()
-			c.scrollback.ScrollBottom()
-			c.mu.Unlock()
-			c.renderScrollback()
-
-		case ActionYank:
-			c.yankScrollback()
-
-		case ActionDetach:
-			c.detach()
-			return nil
-
-		case ActionKillSession:
-			c.killSession()
-			return nil
-
-		case ActionKillServer:
-			c.stopServer()
+		if err := c.dispatcher.DispatchInput(c, res); errors.Is(err, ErrClientExit) {
 			return nil
 		}
 	}
@@ -633,188 +464,21 @@ func (c *Client) findWorkspaceFromHeaderClick(clickX int) int {
 }
 
 func (c *Client) handleMouseEvent(evt *MouseEvent) {
-	if evt == nil {
-		return
-	}
-
-	c.mu.Lock()
-	state := c.lastState
-	cols := c.cols
-	rows := c.rows
-	c.mu.Unlock()
-
-	// 1. Mouse Wheel Scrolling
-	if evt.Button == MouseWheelUp {
-		if state.Mode != protocol.ModeScrollback {
-			c.enterScrollback()
-		}
-		c.mu.Lock()
-		c.scrollback.ScrollUp(3, rows)
-		c.mu.Unlock()
-		c.renderScrollback()
-		return
-	}
-
-	if evt.Button == MouseWheelDown {
-		if state.Mode == protocol.ModeScrollback {
-			c.mu.Lock()
-			c.scrollback.ScrollDown(3)
-			if c.scrollback.Offset() == 0 {
-				c.mu.Unlock()
-				c.exitScrollback()
-			} else {
-				c.mu.Unlock()
-				c.renderScrollback()
-			}
-		}
-		return
-	}
-
-	// 2. Mouse Drag (Dynamic Resize for both vertical and horizontal splits)
-	if evt.IsDrag {
-		if c.dragStart != nil && cols > 0 && rows > 0 {
-			dx := evt.X - c.dragStart.X
-			dy := evt.Y - c.dragStart.Y
-			absDx := dx
-			if absDx < 0 {
-				absDx = -absDx
-			}
-			absDy := dy
-			if absDy < 0 {
-				absDy = -absDy
-			}
-
-			if absDx >= absDy && absDx > 2 {
-				delta := float64(dx) / float64(cols)
-				c.sendAction(protocol.ActionResizeDelta, map[string]string{
-					"delta": fmt.Sprintf("%.2f", delta),
-				})
-				c.dragStart.X = evt.X
-			} else if absDy > absDx && absDy > 1 {
-				delta := float64(dy) / float64(rows)
-				c.sendAction(protocol.ActionResizeDelta, map[string]string{
-					"delta": fmt.Sprintf("%.2f", delta),
-				})
-				c.dragStart.Y = evt.Y
-			}
-		}
-		return
-	}
-
-	// Release button terminates drag
-	if !evt.IsDown {
-		c.dragStart = nil
-		return
-	}
-
-	// 3. Mouse Click (Left Button)
-	if evt.Button == MouseBtnLeft && evt.IsDown {
-		// Row 1: Top header / workspaces
-		if evt.Y == 1 {
-			wsNum := c.findWorkspaceFromHeaderClick(evt.X)
-			if wsNum > 0 {
-				c.sendAction(protocol.ActionSwitchWorkspace, map[string]string{
-					"workspace": fmt.Sprintf("%d", wsNum),
-				})
-				return
-			}
-			// Clicking layout badge on the far right cycles the layout preset
-			if evt.X >= cols-12 {
-				c.sendAction(protocol.ActionCycleLayout, nil)
-				return
-			}
-			return
-		}
-
-		// Rows 2..rows-1: Panes
-		for _, p := range state.Panes {
-			if evt.X >= p.X+1 && evt.X <= p.X+p.W && evt.Y >= p.Y+1 && evt.Y <= p.Y+p.H {
-				if !p.IsActive {
-					c.mu.Lock()
-					c.lastState.ActivePaneID = p.ID
-					for i := range c.lastState.Panes {
-						c.lastState.Panes[i].IsActive = (c.lastState.Panes[i].ID == p.ID)
-					}
-					newState := c.lastState
-					c.mu.Unlock()
-					c.renderChrome(newState)
-					c.sendAction(protocol.ActionFocusPane, map[string]string{
-						"pane_id": p.ID,
-					})
-				}
-				c.dragStart = &DragPoint{X: evt.X, Y: evt.Y}
-				break
-			}
-		}
-	}
+	c.mouseHandler.Handle(c, evt)
 }
 
 func (c *Client) executePaletteItem(item PaletteItem) {
-	switch item.Action {
-	case ActionSplitAuto:
-		c.sendAction(protocol.ActionSplitAuto, nil)
-	case ActionSplitVertical:
-		c.sendAction(protocol.ActionSplitV, nil)
-	case ActionSplitHorizontal:
-		c.sendAction(protocol.ActionSplitH, nil)
-	case ActionSwapNext:
-		c.sendAction(protocol.ActionSwapNext, nil)
-	case ActionSwapLeft:
-		c.sendAction(protocol.ActionSwapLeft, nil)
-	case ActionSwapDown:
-		c.sendAction(protocol.ActionSwapDown, nil)
-	case ActionSwapUp:
-		c.sendAction(protocol.ActionSwapUp, nil)
-	case ActionSwapRight:
-		c.sendAction(protocol.ActionSwapRight, nil)
-	case ActionMoveToWorkspace:
-		c.sendAction(protocol.ActionMovePaneWS, map[string]string{
-			"workspace": fmt.Sprintf("%d", item.Workspace),
-		})
-	case ActionCycleLayout:
-		c.sendAction(protocol.ActionCycleLayout, nil)
-	case ActionSetLayoutBSP:
-		c.sendAction(protocol.ActionSetLayout, map[string]string{"type": "bsp"})
-	case ActionSetLayoutMaster:
-		c.sendAction(protocol.ActionSetLayout, map[string]string{"type": "master_stack"})
-	case ActionSetLayoutGrid:
-		c.sendAction(protocol.ActionSetLayout, map[string]string{"type": "grid"})
-	case ActionRenameWorkspace:
-		query := strings.TrimSpace(c.palette.Query)
-		// Extract name if query starts with "rename" or has words
-		parts := strings.Fields(query)
-		name := ""
-		if len(parts) >= 2 && strings.EqualFold(parts[0], "rename") {
-			name = strings.Join(parts[1:], " ")
-		} else if len(parts) == 1 && !strings.EqualFold(parts[0], "rename") {
-			name = parts[0]
-		}
-		if name == "" {
-			name = fmt.Sprintf("work-%d", c.lastState.ActiveWorkspace)
-		}
-		c.sendAction(protocol.ActionRenameWorkspace, map[string]string{
-			"name": name,
-		})
-	case ActionClosePane:
-		c.sendAction(protocol.ActionClosePane, nil)
-	case ActionToggleMonocle:
-		c.sendAction(protocol.ActionToggleMonocle, nil)
-	case ActionSwitchWorkspace:
-		c.sendAction(protocol.ActionSwitchWorkspace, map[string]string{
-			"workspace": fmt.Sprintf("%d", item.Workspace),
-		})
-	case ActionModeChange:
-		c.sendAction(protocol.ActionModeChange, map[string]string{"target": string(protocol.ModeResize)})
-	case ActionEnterScrollback:
-		c.enterScrollback()
-	case ActionToggleHelp:
-		c.toggleHelpModal()
-	case ActionDetach:
-		c.detach()
+	query := ""
+	c.mu.Lock()
+	if c.palette != nil {
+		query = c.palette.Query
 	}
+	c.mu.Unlock()
+	_ = c.dispatcher.DispatchPaletteItem(c, item, query)
 }
 
-func (c *Client) sendAction(action string, params map[string]string) {
+// SendAction writes an ActionPayload envelope to the daemon socket.
+func (c *Client) SendAction(action string, params map[string]string) {
 	ap, _ := json.Marshal(protocol.ActionPayload{
 		Action: action,
 		Params: params,
@@ -823,6 +487,164 @@ func (c *Client) sendAction(action string, params map[string]string) {
 		Type:    protocol.MsgAction,
 		Payload: ap,
 	})
+}
+
+func (c *Client) sendAction(action string, params map[string]string) {
+	c.SendAction(action, params)
+}
+
+// SendInput writes raw input bytes to a target pane process in the daemon.
+func (c *Client) SendInput(paneID string, data []byte) {
+	ip, _ := json.Marshal(protocol.InputPayload{Data: data})
+	_ = protocol.WriteEnvelope(c.conn, protocol.Envelope{
+		Type:    protocol.MsgInput,
+		PaneID:  paneID,
+		Payload: ip,
+	})
+}
+
+// EnterScrollback initiates scrollback history capture and enters vi motion mode.
+func (c *Client) EnterScrollback() {
+	c.enterScrollback()
+}
+
+// ExitScrollback exits scrollback history mode and returns to normal terminal display.
+func (c *Client) ExitScrollback() {
+	c.exitScrollback()
+}
+
+// Scrollback returns the active scrollback buffer viewer.
+func (c *Client) Scrollback() *ScrollbackViewer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.scrollback
+}
+
+// RenderScrollback renders the visible scrollback slice to standard output.
+func (c *Client) RenderScrollback() {
+	c.renderScrollback()
+}
+
+// YankScrollback copies the currently visible scrollback screen lines to the clipboard.
+func (c *Client) YankScrollback() {
+	c.yankScrollback()
+}
+
+// OpenPalette initializes and displays the fuzzy command palette.
+func (c *Client) OpenPalette(totalWorkspaces int) {
+	c.mu.Lock()
+	c.palette = NewPaletteWithWorkspaces(totalWorkspaces)
+	c.mu.Unlock()
+	c.renderPalette()
+}
+
+// ClosePalette clears and dismisses the fuzzy command palette overlay.
+func (c *Client) ClosePalette() {
+	c.closePalette()
+}
+
+// Palette returns the active fuzzy command palette instance.
+func (c *Client) Palette() *Palette {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.palette
+}
+
+// RenderPalette paints the fuzzy command palette overlay to standard output.
+func (c *Client) RenderPalette() {
+	c.renderPalette()
+}
+
+// ToggleHelp toggles the interactive keybinding reference modal.
+func (c *Client) ToggleHelp() {
+	c.toggleHelpModal()
+}
+
+// Detach disconnects the client UI while keeping sessions running in the daemon.
+func (c *Client) Detach() {
+	c.detach()
+}
+
+// KillSession terminates the current session and all its pane processes.
+func (c *Client) KillSession() {
+	c.killSession()
+}
+
+// StopServer stops the background daemon process and all active sessions.
+func (c *Client) StopServer() {
+	c.stopServer()
+}
+
+// GetActivePaneID returns the identifier of the currently focused pane.
+func (c *Client) GetActivePaneID() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastState.ActivePaneID
+}
+
+// GetLastState returns the most recent layout state snapshot.
+func (c *Client) GetLastState() protocol.LayoutStatePayload {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastState
+}
+
+// GetRows returns the current terminal row count.
+func (c *Client) GetRows() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.rows
+}
+
+// State returns the current layout state for MouseContext.
+func (c *Client) State() protocol.LayoutStatePayload {
+	return c.GetLastState()
+}
+
+// Dimensions returns terminal columns and rows under lock.
+func (c *Client) Dimensions() (int, int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cols, c.rows
+}
+
+// FocusPane shifts focus to a target pane and notifies the daemon.
+func (c *Client) FocusPane(paneID string) {
+	c.mu.Lock()
+	c.lastState.ActivePaneID = paneID
+	for i := range c.lastState.Panes {
+		c.lastState.Panes[i].IsActive = (c.lastState.Panes[i].ID == paneID)
+	}
+	newState := c.lastState
+	c.mu.Unlock()
+	c.renderChrome(newState)
+	c.SendAction(protocol.ActionFocusPane, map[string]string{
+		"pane_id": paneID,
+	})
+}
+
+// SwitchWorkspace requests switching to a target workspace number.
+func (c *Client) SwitchWorkspace(wsNum int) {
+	c.SendAction(protocol.ActionSwitchWorkspace, map[string]string{
+		"workspace": fmt.Sprintf("%d", wsNum),
+	})
+}
+
+// CycleLayout requests cycling to the next tiling preset in the active workspace.
+func (c *Client) CycleLayout() {
+	c.SendAction(protocol.ActionCycleLayout, nil)
+}
+
+// ResizeDelta requests adjusting pane split ratios by delta.
+func (c *Client) ResizeDelta(delta float64) {
+	c.SendAction(protocol.ActionResizeDelta, map[string]string{
+		"delta": fmt.Sprintf("%.2f", delta),
+	})
+}
+
+// FindWorkspaceFromHeaderClick calculates which workspace tab was clicked in row 1.
+func (c *Client) FindWorkspaceFromHeaderClick(clickX int) int {
+	return c.findWorkspaceFromHeaderClick(clickX)
 }
 
 // renderChrome delegates drawing of the top tab bar, pane borders, and bottom agent status bar to ChromeRenderer.
