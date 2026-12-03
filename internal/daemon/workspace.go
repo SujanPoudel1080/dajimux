@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"github.com/SujanPoudel1080/dajimux/internal/bsp"
+	"github.com/SujanPoudel1080/dajimux/internal/state"
 )
 
 // Workspace represents a distinct virtual desktop layout of panes.
@@ -276,4 +277,60 @@ func (w *Workspace) SetRootPane(paneID string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.Tree = bsp.NewTree(paneID)
+}
+
+// DisplayName returns the workspace's display name thread-safely.
+func (w *Workspace) DisplayName() string {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.Name
+}
+
+// BoundsSize returns the workspace's outer viewport width and height.
+func (w *Workspace) BoundsSize() (int, int) {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.Bounds.W, w.Bounds.H
+}
+
+// ToSerialized captures a thread-safe snapshot of the workspace layout for state persistence.
+func (w *Workspace) ToSerialized() *state.SerializedWorkspace {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+
+	var rootNode *bsp.Node
+	layoutType := string(bsp.LayoutBSP)
+	activePaneID := ""
+	if w.Tree != nil {
+		rootNode = w.Tree.Root
+		layoutType = string(w.Tree.LayoutType)
+		activePaneID = w.Tree.ActivePaneID
+	}
+
+	return &state.SerializedWorkspace{
+		ID:           w.ID,
+		Name:         w.Name,
+		LayoutType:   layoutType,
+		ActivePaneID: activePaneID,
+		Tree:         state.SerializeBSPNode(rootNode),
+	}
+}
+
+// NewWorkspaceFromSerialized reconstructs a Workspace and its layout tree from persisted state.
+func NewWorkspaceFromSerialized(sws *state.SerializedWorkspace) *Workspace {
+	lt := bsp.LayoutBSP
+	if sws.LayoutType != "" {
+		lt = bsp.LayoutType(sws.LayoutType)
+	}
+	return &Workspace{
+		ID:   sws.ID,
+		Name: sws.Name,
+		Tree: &bsp.Tree{
+			Root:          state.DeserializeBSPNode(sws.Tree, nil),
+			ActivePaneID:  sws.ActivePaneID,
+			LayoutType:    lt,
+			MasterRatio:   0.60,
+			MonoclePaneID: "",
+		},
+	}
 }
