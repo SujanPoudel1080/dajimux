@@ -145,11 +145,7 @@ func (d *Daemon) handlePaneCaptureMsg(attachedSession *Session, writer *protocol
 			TargetPaneID: p.TargetPaneID,
 			Lines:        lines,
 		}
-		data, _ := json.Marshal(res)
-		_ = writer.Write(protocol.Envelope{
-			Type:    protocol.MsgPaneCaptureRes,
-			Payload: data,
-		})
+		writeJSONEnvelope(writer, protocol.MsgPaneCaptureRes, res)
 	}
 }
 
@@ -184,11 +180,7 @@ func (d *Daemon) handleListSessionsMsg(writer *protocol.EnvelopeWriter) {
 		})
 	}
 
-	resData, _ := json.Marshal(protocol.ListSessionsResponse{Sessions: summaries})
-	_ = writer.Write(protocol.Envelope{
-		Type:    protocol.MsgListSessionsRes,
-		Payload: resData,
-	})
+	writeJSONEnvelope(writer, protocol.MsgListSessionsRes, protocol.ListSessionsResponse{Sessions: summaries})
 }
 
 func (d *Daemon) handleListPanesMsg(writer *protocol.EnvelopeWriter, env *protocol.Envelope) {
@@ -209,11 +201,22 @@ func (d *Daemon) handleListPanesMsg(writer *protocol.EnvelopeWriter, env *protoc
 		panes = append(panes, sess.DetailedPanes()...)
 	}
 
-	resData, _ := json.Marshal(protocol.ListPanesResponse{Panes: panes})
+	writeJSONEnvelope(writer, protocol.MsgListPanesRes, protocol.ListPanesResponse{Panes: panes})
+}
+
+func writeJSONEnvelope(writer *protocol.EnvelopeWriter, msgType protocol.MessageType, payload any) {
+	data, _ := json.Marshal(payload)
 	_ = writer.Write(protocol.Envelope{
-		Type:    protocol.MsgListPanesRes,
-		Payload: resData,
+		Type:    msgType,
+		Payload: data,
 	})
+}
+
+func errorString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
 
 func (d *Daemon) handleSpawnPaneMsg(writer *protocol.EnvelopeWriter, env *protocol.Envelope) {
@@ -230,13 +233,9 @@ func (d *Daemon) handleSpawnPaneMsg(writer *protocol.EnvelopeWriter, env *protoc
 	d.mu.RUnlock()
 
 	if sess == nil {
-		resData, _ := json.Marshal(protocol.SpawnPaneResponse{
+		writeJSONEnvelope(writer, protocol.MsgSpawnPaneRes, protocol.SpawnPaneResponse{
 			Success: false,
 			Error:   fmt.Sprintf("session %q not found", sessionName),
-		})
-		_ = writer.Write(protocol.Envelope{
-			Type:    protocol.MsgSpawnPaneRes,
-			Payload: resData,
 		})
 		return
 	}
@@ -248,24 +247,16 @@ func (d *Daemon) handleSpawnPaneMsg(writer *protocol.EnvelopeWriter, env *protoc
 
 	newPane, err := sess.SpawnPane(dir, req.Cwd, req.Command)
 	if err != nil {
-		resData, _ := json.Marshal(protocol.SpawnPaneResponse{
+		writeJSONEnvelope(writer, protocol.MsgSpawnPaneRes, protocol.SpawnPaneResponse{
 			Success: false,
 			Error:   err.Error(),
 		})
-		_ = writer.Write(protocol.Envelope{
-			Type:    protocol.MsgSpawnPaneRes,
-			Payload: resData,
-		})
-	} else {
-		resData, _ := json.Marshal(protocol.SpawnPaneResponse{
-			Success: true,
-			PaneID:  newPane.ID,
-		})
-		_ = writer.Write(protocol.Envelope{
-			Type:    protocol.MsgSpawnPaneRes,
-			Payload: resData,
-		})
+		return
 	}
+	writeJSONEnvelope(writer, protocol.MsgSpawnPaneRes, protocol.SpawnPaneResponse{
+		Success: true,
+		PaneID:  newPane.ID,
+	})
 }
 
 func (d *Daemon) handleClosePaneMsg(writer *protocol.EnvelopeWriter, env *protocol.Envelope) {
@@ -273,29 +264,17 @@ func (d *Daemon) handleClosePaneMsg(writer *protocol.EnvelopeWriter, env *protoc
 	_ = json.Unmarshal(env.Payload, &req)
 
 	if req.PaneID == "" {
-		resData, _ := json.Marshal(protocol.ClosePaneResponse{
+		writeJSONEnvelope(writer, protocol.MsgClosePaneRes, protocol.ClosePaneResponse{
 			Success: false,
 			Error:   "pane_id is required",
-		})
-		_ = writer.Write(protocol.Envelope{
-			Type:    protocol.MsgClosePaneRes,
-			Payload: resData,
 		})
 		return
 	}
 
 	err := d.ClosePaneByID(req.PaneID)
-	errStr := ""
-	if err != nil {
-		errStr = err.Error()
-	}
-	resData, _ := json.Marshal(protocol.ClosePaneResponse{
+	writeJSONEnvelope(writer, protocol.MsgClosePaneRes, protocol.ClosePaneResponse{
 		Success: err == nil,
-		Error:   errStr,
-	})
-	_ = writer.Write(protocol.Envelope{
-		Type:    protocol.MsgClosePaneRes,
-		Payload: resData,
+		Error:   errorString(err),
 	})
 }
 
@@ -304,29 +283,17 @@ func (d *Daemon) handleKillSessionMsg(writer *protocol.EnvelopeWriter, env *prot
 	_ = json.Unmarshal(env.Payload, &req)
 
 	if req.SessionName == "" {
-		resData, _ := json.Marshal(protocol.KillSessionResponse{
+		writeJSONEnvelope(writer, protocol.MsgKillSessionRes, protocol.KillSessionResponse{
 			Success: false,
 			Error:   "session_name is required",
-		})
-		_ = writer.Write(protocol.Envelope{
-			Type:    protocol.MsgKillSessionRes,
-			Payload: resData,
 		})
 		return
 	}
 
 	err := d.KillSession(req.SessionName)
-	errStr := ""
-	if err != nil {
-		errStr = err.Error()
-	}
-	resData, _ := json.Marshal(protocol.KillSessionResponse{
+	writeJSONEnvelope(writer, protocol.MsgKillSessionRes, protocol.KillSessionResponse{
 		Success: err == nil,
-		Error:   errStr,
-	})
-	_ = writer.Write(protocol.Envelope{
-		Type:    protocol.MsgKillSessionRes,
-		Payload: resData,
+		Error:   errorString(err),
 	})
 }
 
@@ -335,29 +302,17 @@ func (d *Daemon) handleRenameSessionMsg(writer *protocol.EnvelopeWriter, env *pr
 	_ = json.Unmarshal(env.Payload, &req)
 
 	if req.OldName == "" || req.NewName == "" {
-		resData, _ := json.Marshal(protocol.RenameSessionResponse{
+		writeJSONEnvelope(writer, protocol.MsgRenameSessionRes, protocol.RenameSessionResponse{
 			Success: false,
 			Error:   "old_name and new_name are required",
-		})
-		_ = writer.Write(protocol.Envelope{
-			Type:    protocol.MsgRenameSessionRes,
-			Payload: resData,
 		})
 		return
 	}
 
 	err := d.RenameSession(req.OldName, req.NewName)
-	errStr := ""
-	if err != nil {
-		errStr = err.Error()
-	}
-	resData, _ := json.Marshal(protocol.RenameSessionResponse{
+	writeJSONEnvelope(writer, protocol.MsgRenameSessionRes, protocol.RenameSessionResponse{
 		Success: err == nil,
-		Error:   errStr,
-	})
-	_ = writer.Write(protocol.Envelope{
-		Type:    protocol.MsgRenameSessionRes,
-		Payload: resData,
+		Error:   errorString(err),
 	})
 }
 
@@ -366,29 +321,17 @@ func (d *Daemon) handleRenameWorkspaceMsg(writer *protocol.EnvelopeWriter, env *
 	_ = json.Unmarshal(env.Payload, &req)
 
 	if req.NewName == "" {
-		resData, _ := json.Marshal(protocol.RenameWorkspaceResponse{
+		writeJSONEnvelope(writer, protocol.MsgRenameWorkspaceRes, protocol.RenameWorkspaceResponse{
 			Success: false,
 			Error:   "new_name is required",
-		})
-		_ = writer.Write(protocol.Envelope{
-			Type:    protocol.MsgRenameWorkspaceRes,
-			Payload: resData,
 		})
 		return
 	}
 
 	err := d.RenameWorkspace(req.SessionName, req.WorkspaceID, req.NewName)
-	errStr := ""
-	if err != nil {
-		errStr = err.Error()
-	}
-	resData, _ := json.Marshal(protocol.RenameWorkspaceResponse{
+	writeJSONEnvelope(writer, protocol.MsgRenameWorkspaceRes, protocol.RenameWorkspaceResponse{
 		Success: err == nil,
-		Error:   errStr,
-	})
-	_ = writer.Write(protocol.Envelope{
-		Type:    protocol.MsgRenameWorkspaceRes,
-		Payload: resData,
+		Error:   errorString(err),
 	})
 }
 
