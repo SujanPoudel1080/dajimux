@@ -164,7 +164,7 @@ func (ad *ActionDispatcher) registerDefaults() {
 	ad.handlers[protocol.ActionRenameWorkspace] = func(s *Session, params map[string]string) error {
 		name := params["name"]
 		if name != "" {
-			wsNum := s.ActiveWS
+			wsNum := s.ActiveWorkspaceID()
 			if params["workspace"] != "" {
 				_, _ = fmt.Sscanf(params["workspace"], "%d", &wsNum)
 			}

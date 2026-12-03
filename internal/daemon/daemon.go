@@ -26,6 +26,7 @@ type Daemon struct {
 	clients          map[net.Conn]*clientEntry
 	isClosing        bool
 	actionDispatcher *ActionDispatcher
+	envelopeRouter   *EnvelopeRouter
 }
 
 type clientEntry struct {
@@ -68,6 +69,7 @@ func NewDaemonWithConfig(socketPath string, cfg *config.Config) *Daemon {
 		Config:           cfg,
 		clients:          make(map[net.Conn]*clientEntry),
 		actionDispatcher: NewActionDispatcher(),
+		envelopeRouter:   NewEnvelopeRouter(),
 	}
 }
 
@@ -162,73 +164,19 @@ func (d *Daemon) GetOrCreateSession(name string, cols, rows int) (*Session, erro
 func (d *Daemon) handleConnection(conn net.Conn) {
 	defer conn.Close()
 
-	var attachedSession *Session
+	ctx := &connContext{
+		conn:   conn,
+		writer: protocol.NewEnvelopeWriter(conn),
+	}
 	reader := protocol.NewEnvelopeReader(conn)
-	writer := protocol.NewEnvelopeWriter(conn)
 
 	for {
 		env, err := reader.Read()
 		if err != nil {
 			break
 		}
-
-		switch env.Type {
-		case protocol.MsgAttach:
-			session, err := d.handleAttachMsg(conn, writer, env)
-			if err == nil {
-				attachedSession = session
-			}
-
-		case protocol.MsgInput:
-			d.handleInputMsg(attachedSession, env)
-
-		case protocol.MsgResize:
-			d.handleResizeMsg(conn, attachedSession, env)
-
-		case protocol.MsgAction:
-			if attachedSession != nil {
-				var p protocol.ActionPayload
-				if err := json.Unmarshal(env.Payload, &p); err == nil {
-					_ = d.actionDispatcher.Dispatch(attachedSession, p)
-				}
-			}
-
-		case protocol.MsgAgentStatus:
-			d.handleAgentStatusMsg(attachedSession, env)
-
-		case protocol.MsgAgentSend:
-			d.handleAgentSendMsg(attachedSession, writer, env)
-
-		case protocol.MsgPaneCapture:
-			d.handlePaneCaptureMsg(attachedSession, writer, env)
-
-		case protocol.MsgListSessions:
-			d.handleListSessionsMsg(writer)
-
-		case protocol.MsgListPanes:
-			d.handleListPanesMsg(writer, env)
-
-		case protocol.MsgSpawnPane:
-			d.handleSpawnPaneMsg(writer, env)
-
-		case protocol.MsgClosePane:
-			d.handleClosePaneMsg(writer, env)
-
-		case protocol.MsgKillSession:
-			d.handleKillSessionMsg(writer, env)
-
-		case protocol.MsgRenameSession:
-			d.handleRenameSessionMsg(writer, env)
-
-		case protocol.MsgRenameWorkspace:
-			d.handleRenameWorkspaceMsg(writer, env)
-
-		case protocol.MsgStopServer:
-			d.handleStopServerMsg(writer)
-			return
-
-		case protocol.MsgDetach:
-			return
+		if !d.envelopeRouter.Dispatch(d, ctx, env) {
+			break
 		}
 	}
 
@@ -236,8 +184,8 @@ func (d *Daemon) handleConnection(conn net.Conn) {
 	delete(d.clients, conn)
 	d.mu.Unlock()
 
-	if attachedSession != nil {
-		d.updateSessionDimensions(attachedSession)
+	if ctx.session != nil {
+		d.updateSessionDimensions(ctx.session)
 	}
 }
 
