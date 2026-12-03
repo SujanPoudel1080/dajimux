@@ -9,7 +9,6 @@ import (
 	"github.com/SujanPoudel1080/dajimux/internal/bsp"
 	"github.com/SujanPoudel1080/dajimux/internal/config"
 	"github.com/SujanPoudel1080/dajimux/internal/protocol"
-	"github.com/SujanPoudel1080/dajimux/internal/state"
 )
 
 // Session manages workspaces, panes, and agent telemetry for a named session.
@@ -72,11 +71,7 @@ func NewSessionWithConfig(name string, cols, rows int, cfg *config.Config, onSta
 	s.Workspaces[1] = ws
 
 	// Start initial shell
-	env := []string{
-		fmt.Sprintf("DAJIMUX_SESSION=%s", s.Name),
-		fmt.Sprintf("DAJIMUX_WORKSPACE=%d", 1),
-	}
-	if err := initialPane.Start(s.defaultShell(), ws.Bounds.W, ws.Bounds.H, env); err != nil {
+	if err := initialPane.Start(s.defaultShell(), ws.Bounds.W, ws.Bounds.H, s.sessionEnv(1)); err != nil {
 		return nil, fmt.Errorf("start initial pane: %w", err)
 	}
 
@@ -120,10 +115,24 @@ func (s *Session) defaultShell() string {
 	return ""
 }
 
+func (s *Session) sessionEnv(wsID int) []string {
+	return []string{
+		fmt.Sprintf("DAJIMUX_SESSION=%s", s.Name),
+		fmt.Sprintf("DAJIMUX_WORKSPACE=%d", wsID),
+	}
+}
+
 func (s *Session) nextPaneID() string {
 	id := fmt.Sprintf("pane-%d", s.paneCounter)
 	s.paneCounter++
 	return id
+}
+
+// ActiveWorkspaceID returns the ID of the currently active workspace thread-safely.
+func (s *Session) ActiveWorkspaceID() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.ActiveWS
 }
 
 // ActiveWorkspace returns the currently selected workspace.
@@ -174,53 +183,7 @@ func (s *Session) VisiblePanes() []*Pane {
 
 // SplitActive splits the currently focused pane horizontally or vertically.
 func (s *Session) SplitActive(dir bsp.SplitDirection) (*Pane, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	ws := s.Workspaces[s.ActiveWS]
-	if ws == nil {
-		return nil, fmt.Errorf("no active workspace")
-	}
-
-	targetPaneID := ws.ActivePaneID()
-	newID := s.nextPaneID()
-	newPane := s.createPane(newID, "shell")
-	s.Panes[newID] = newPane
-
-	if err := ws.Split(targetPaneID, newID, dir); err != nil {
-		delete(s.Panes, newID)
-		return nil, err
-	}
-
-	ws.Layout(s.Cols, s.Rows)
-
-	env := []string{
-		fmt.Sprintf("DAJIMUX_SESSION=%s", s.Name),
-		fmt.Sprintf("DAJIMUX_WORKSPACE=%d", s.ActiveWS),
-	}
-
-	w, h := 40, 12
-	if _, vw, vh, ok := ws.PaneGeometry(newID); ok {
-		w, h = vw, vh
-	}
-	if w < 2 {
-		w = 2
-	}
-	if h < 2 {
-		h = 2
-	}
-
-	if err := newPane.Start(s.defaultShell(), w, h, env); err != nil {
-		_ = ws.ClosePane(newID)
-		delete(s.Panes, newID)
-		return nil, fmt.Errorf("failed to spawn pane process: %w", err)
-	}
-
-	// Update bounds of existing panes
-	s.syncPaneSizes(ws)
-
-	go s.NotifyState()
-	return newPane, nil
+	return s.splitAndStartPane(dir, "", "", false)
 }
 
 // SplitActiveAuto automatically splits the active pane vertically if wide, or horizontally if tall.
@@ -245,6 +208,10 @@ func (s *Session) SplitActiveAuto() (*Pane, error) {
 
 // SpawnPane dynamically splits the active pane and launches a shell with optional CWD and initial command.
 func (s *Session) SpawnPane(dir bsp.SplitDirection, cwd string, initialCmd string) (*Pane, error) {
+	return s.splitAndStartPane(dir, cwd, initialCmd, true)
+}
+
+func (s *Session) splitAndStartPane(dir bsp.SplitDirection, cwd, initialCmd string, focusNew bool) (*Pane, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -265,11 +232,6 @@ func (s *Session) SpawnPane(dir bsp.SplitDirection, cwd string, initialCmd strin
 
 	ws.Layout(s.Cols, s.Rows)
 
-	env := []string{
-		fmt.Sprintf("DAJIMUX_SESSION=%s", s.Name),
-		fmt.Sprintf("DAJIMUX_WORKSPACE=%d", s.ActiveWS),
-	}
-
 	w, h := 40, 12
 	if _, vw, vh, ok := ws.PaneGeometry(newID); ok {
 		w, h = vw, vh
@@ -281,13 +243,15 @@ func (s *Session) SpawnPane(dir bsp.SplitDirection, cwd string, initialCmd strin
 		h = 2
 	}
 
-	if err := newPane.StartWithCwd(s.defaultShell(), w, h, env, cwd); err != nil {
+	if err := newPane.StartWithCwd(s.defaultShell(), w, h, s.sessionEnv(s.ActiveWS), cwd); err != nil {
 		_ = ws.ClosePane(newID)
 		delete(s.Panes, newID)
 		return nil, fmt.Errorf("failed to spawn pane process: %w", err)
 	}
 
-	ws.SetActivePane(newID)
+	if focusNew {
+		ws.SetActivePane(newID)
+	}
 	s.syncPaneSizes(ws)
 
 	if initialCmd != "" {
@@ -536,11 +500,8 @@ func (s *Session) MoveActiveToWorkspace(targetWS int) error {
 		newID := s.nextPaneID()
 		replacementPane := s.createPane(newID, "shell")
 		s.Panes[newID] = replacementPane
-		env := []string{
-			fmt.Sprintf("DAJIMUX_SESSION=%s", s.Name),
-			fmt.Sprintf("DAJIMUX_WORKSPACE=%d", s.ActiveWS),
-		}
-		_ = replacementPane.Start(s.defaultShell(), srcWS.Bounds.W, srcWS.Bounds.H, env)
+		w, h := srcWS.BoundsSize()
+		_ = replacementPane.Start(s.defaultShell(), w, h, s.sessionEnv(s.ActiveWS))
 		srcWS.SetRootPane(newID)
 	} else {
 		_ = srcWS.ClosePane(activePaneID)
@@ -586,11 +547,8 @@ func (s *Session) SwitchWorkspace(num int) {
 		ws.Layout(s.Cols, s.Rows)
 		s.Workspaces[num] = ws
 
-		env := []string{
-			fmt.Sprintf("DAJIMUX_SESSION=%s", s.Name),
-			fmt.Sprintf("DAJIMUX_WORKSPACE=%d", num),
-		}
-		_ = newPane.Start(s.defaultShell(), ws.Bounds.W, ws.Bounds.H, env)
+		w, h := ws.BoundsSize()
+		_ = newPane.Start(s.defaultShell(), w, h, s.sessionEnv(num))
 	}
 
 	s.ActiveWS = num
@@ -751,7 +709,7 @@ func (s *Session) GetLayoutState() protocol.LayoutStatePayload {
 		if w, ok := s.Workspaces[i]; ok {
 			workspacesMeta = append(workspacesMeta, protocol.WorkspaceMeta{
 				ID:   i,
-				Name: w.Name,
+				Name: w.DisplayName(),
 			})
 		}
 	}
@@ -779,53 +737,6 @@ func (s *Session) NotifyState() {
 	if s.OnStateChange != nil {
 		s.OnStateChange(s.GetLayoutState())
 	}
-}
-
-// ToSerialized converts the live session state into a serializable structure.
-func (s *Session) ToSerialized() *state.SerializedSession {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	ss := &state.SerializedSession{
-		Name:       s.Name,
-		ActiveWS:   s.ActiveWS,
-		Workspaces: make(map[int]*state.SerializedWorkspace),
-		Panes:      make(map[string]*state.SerializedPane),
-	}
-
-	for id, p := range s.Panes {
-		pTitle, pState, pBadge, pCwd := p.Snapshot()
-		ss.Panes[id] = &state.SerializedPane{
-			ID:         p.ID,
-			Title:      pTitle,
-			Cwd:        pCwd,
-			AgentState: pState,
-			AgentBadge: pBadge,
-		}
-	}
-
-	for id, ws := range s.Workspaces {
-		ws.mu.RLock()
-		var rootNode *bsp.Node
-		layoutType := "bsp"
-		activePaneID := ""
-		if ws.Tree != nil {
-			rootNode = ws.Tree.Root
-			layoutType = string(ws.Tree.LayoutType)
-			activePaneID = ws.Tree.ActivePaneID
-		}
-		sws := &state.SerializedWorkspace{
-			ID:           ws.ID,
-			Name:         ws.Name,
-			LayoutType:   layoutType,
-			ActivePaneID: activePaneID,
-			Tree:         state.SerializeBSPNode(rootNode),
-		}
-		ws.mu.RUnlock()
-		ss.Workspaces[id] = sws
-	}
-
-	return ss
 }
 
 // Rename updates the session name thread-safely.
@@ -871,92 +782,4 @@ func (s *Session) DetailedPanes() []protocol.DetailedPaneInfo {
 		}
 	}
 	return res
-}
-
-// RestoreSessionFromSerialized reconstructs a live Session from saved state.
-// RestoreSessionFromSerialized reconstructs a session from saved state and restarts shells.
-func RestoreSessionFromSerialized(ss *state.SerializedSession, cols, rows int, onStateChange func(protocol.LayoutStatePayload)) (*Session, error) {
-	return RestoreSessionFromSerializedWithConfig(ss, cols, rows, nil, onStateChange)
-}
-
-// RestoreSessionFromSerializedWithConfig reconstructs a session from saved state and configuration.
-func RestoreSessionFromSerializedWithConfig(ss *state.SerializedSession, cols, rows int, cfg *config.Config, onStateChange func(protocol.LayoutStatePayload)) (*Session, error) {
-	if cols <= 0 {
-		cols = 80
-	}
-	if rows <= 0 {
-		rows = 24
-	}
-	if cfg == nil {
-		cfg = config.DefaultConfig()
-	}
-
-	s := &Session{
-		Name:          ss.Name,
-		Workspaces:    make(map[int]*Workspace),
-		ActiveWS:      ss.ActiveWS,
-		Panes:         make(map[string]*Pane),
-		Mode:          protocol.ModeInsert,
-		Cols:          cols,
-		Rows:          rows,
-		Config:        cfg,
-		paneCounter:   1,
-		OnStateChange: onStateChange,
-	}
-
-	s.initBroker()
-
-	// Recreate panes and launch processes in their respective CWDs
-	for id, sp := range ss.Panes {
-		pane := s.createPane(id, sp.Title)
-		pane.Cwd = sp.Cwd
-		pane.AgentState = sp.AgentState
-		pane.AgentBadge = sp.AgentBadge
-		s.Panes[id] = pane
-
-		env := []string{
-			fmt.Sprintf("DAJIMUX_SESSION=%s", s.Name),
-		}
-		_ = pane.StartWithCwd(s.defaultShell(), cols, rows-2, env, sp.Cwd)
-	}
-
-	// Recreate workspaces and BSP trees
-	for id, sws := range ss.Workspaces {
-		lt := bsp.LayoutBSP
-		if sws.LayoutType != "" {
-			lt = bsp.LayoutType(sws.LayoutType)
-		}
-		ws := &Workspace{
-			ID:   sws.ID,
-			Name: sws.Name,
-			Tree: &bsp.Tree{
-				Root:          state.DeserializeBSPNode(sws.Tree, nil),
-				ActivePaneID:  sws.ActivePaneID,
-				LayoutType:    lt,
-				MasterRatio:   0.60,
-				MonoclePaneID: "",
-			},
-		}
-		ws.Layout(cols, rows)
-		s.Workspaces[id] = ws
-		s.syncPaneSizes(ws)
-	}
-
-	if s.ActiveWS == 0 || s.Workspaces[s.ActiveWS] == nil {
-		s.ActiveWS = 1
-	}
-
-	// Ensure there is at least one workspace
-	if len(s.Workspaces) == 0 {
-		initialPaneID := s.nextPaneID()
-		initialPane := s.createPane(initialPaneID, "shell")
-		s.Panes[initialPaneID] = initialPane
-		ws := NewWorkspace(1, "main", initialPaneID)
-		ws.Layout(cols, rows)
-		s.Workspaces[1] = ws
-		_ = initialPane.Start(s.defaultShell(), ws.Bounds.W, ws.Bounds.H, nil)
-	}
-
-	s.paneCounter = len(s.Panes) + 1
-	return s, nil
 }
