@@ -117,6 +117,15 @@ func (d *Daemon) AcceptLoop() error {
 	}
 }
 
+func (d *Daemon) registerSession(name string, s *Session) {
+	s.OnTerminate = func(sessionName string) {
+		go func() {
+			_ = d.KillSession(sessionName)
+		}()
+	}
+	d.Sessions[name] = s
+}
+
 // GetOrCreateSession retrieves an existing session or initializes a new one.
 func (d *Daemon) GetOrCreateSession(name string, cols, rows int) (*Session, error) {
 	d.mu.Lock()
@@ -133,12 +142,7 @@ func (d *Daemon) GetOrCreateSession(name string, cols, rows int) (*Session, erro
 				d.broadcastLayoutState(name, state)
 			})
 			if err == nil {
-				s.OnTerminate = func(sessionName string) {
-					go func() {
-						_ = d.KillSession(sessionName)
-					}()
-				}
-				d.Sessions[name] = s
+				d.registerSession(name, s)
 				return s, nil
 			}
 		}
@@ -151,13 +155,7 @@ func (d *Daemon) GetOrCreateSession(name string, cols, rows int) (*Session, erro
 		return nil, err
 	}
 
-	s.OnTerminate = func(sessionName string) {
-		go func() {
-			_ = d.KillSession(sessionName)
-		}()
-	}
-
-	d.Sessions[name] = s
+	d.registerSession(name, s)
 	return s, nil
 }
 
@@ -252,134 +250,6 @@ func (d *Daemon) getSessionForRequest(sessionID string) *Session {
 		}
 	}
 	return d.Sessions[d.DefaultSession]
-}
-
-func (d *Daemon) streamPaneOutput(writer *protocol.EnvelopeWriter, s *Session) {
-	type paneUpdate struct {
-		paneID string
-		data   []byte
-	}
-
-	type paneSub struct {
-		ch   chan []byte
-		stop chan struct{}
-	}
-
-	updateCh := make(chan paneUpdate, 128)
-	subscribed := make(map[string]*paneSub)
-
-	subscribe := func(p *Pane) {
-		if p == nil {
-			return
-		}
-		if _, exists := subscribed[p.ID]; exists {
-			return
-		}
-		subCh := make(chan []byte, 64)
-		stopCh := make(chan struct{})
-		subscribed[p.ID] = &paneSub{ch: subCh, stop: stopCh}
-		p.AddListener(subCh)
-
-		// Start background pump from pane listener into updateCh
-		go func(paneID string, ch <-chan []byte, stop <-chan struct{}) {
-			for {
-				select {
-				case <-stop:
-					return
-				case chunk, ok := <-ch:
-					if !ok {
-						return
-					}
-					select {
-					case updateCh <- paneUpdate{paneID: paneID, data: chunk}:
-					case <-stop:
-						return
-					}
-				}
-			}
-		}(p.ID, subCh, stopCh)
-
-		// Immediately flush recent ANSI buffer so client sees shell prompt/content
-		history := p.GetRawBuffer()
-		if len(history) > 0 {
-			f := protocol.FrameUpdatePayload{
-				PaneID: p.ID,
-				ANSI:   history,
-			}
-			payload, _ := json.Marshal(f)
-			_ = writer.Write(protocol.Envelope{
-				Type:    protocol.MsgFrameUpdate,
-				PaneID:  p.ID,
-				Payload: payload,
-			})
-		}
-	}
-
-	unsubscribe := func(paneID string) {
-		sub, ok := subscribed[paneID]
-		if !ok {
-			return
-		}
-		delete(subscribed, paneID)
-		if p := s.GetPane(paneID); p != nil {
-			p.RemoveListener(sub.ch)
-		}
-		close(sub.stop)
-	}
-
-	// Initial subscription to all visible panes in active workspace
-	for _, p := range s.VisiblePanes() {
-		subscribe(p)
-	}
-
-	defer func() {
-		for pid, sub := range subscribed {
-			if p := s.GetPane(pid); p != nil {
-				p.RemoveListener(sub.ch)
-			}
-			close(sub.stop)
-		}
-	}()
-
-	ticker := time.NewTicker(60 * time.Millisecond)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case update, ok := <-updateCh:
-			if !ok {
-				return
-			}
-			f := protocol.FrameUpdatePayload{
-				PaneID: update.paneID,
-				ANSI:   update.data,
-			}
-			payload, _ := json.Marshal(f)
-			if err := writer.Write(protocol.Envelope{
-				Type:    protocol.MsgFrameUpdate,
-				PaneID:  update.paneID,
-				Payload: payload,
-			}); err != nil {
-				return
-			}
-
-		case <-ticker.C:
-			// Automatically track visible pane changes (navigation, splits, closes, monocle, workspaces)
-			currentVisible := s.VisiblePanes()
-			visibleMap := make(map[string]*Pane, len(currentVisible))
-			for _, p := range currentVisible {
-				visibleMap[p.ID] = p
-				if _, ok := subscribed[p.ID]; !ok {
-					subscribe(p)
-				}
-			}
-			for pid := range subscribed {
-				if _, ok := visibleMap[pid]; !ok {
-					unsubscribe(pid)
-				}
-			}
-		}
-	}
 }
 
 func (d *Daemon) handleAction(s *Session, action protocol.ActionPayload) {
@@ -563,7 +433,7 @@ func (d *Daemon) RenameWorkspace(sessionName string, wsID int, newName string) e
 	}
 
 	if wsID <= 0 {
-		wsID = sess.ActiveWS
+		wsID = sess.ActiveWorkspaceID()
 	}
 
 	sess.RenameWorkspace(wsID, newName)
@@ -586,12 +456,7 @@ func (d *Daemon) RestoreSessions(path string) error {
 				d.broadcastLayoutState(name, lsp)
 			})
 			if err == nil {
-				sess.OnTerminate = func(sessionName string) {
-					go func() {
-						_ = d.KillSession(sessionName)
-					}()
-				}
-				d.Sessions[name] = sess
+				d.registerSession(name, sess)
 			}
 		}
 	}
