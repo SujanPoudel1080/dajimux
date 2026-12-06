@@ -11,7 +11,6 @@ import (
 	"sync"
 	"syscall"
 	"time"
-	"unsafe"
 
 	"github.com/SujanPoudel1080/dajimux/internal/config"
 	"github.com/SujanPoudel1080/dajimux/internal/protocol"
@@ -31,6 +30,7 @@ type Client struct {
 	SessionName       string
 	Config            *config.Config
 	conn              net.Conn
+	term              *TerminalDriver
 	inputHandler      *InputHandler
 	mouseHandler      *MouseHandler
 	dispatcher        *ActionDispatcher
@@ -42,10 +42,8 @@ type Client struct {
 	lastState         protocol.LayoutStatePayload
 	cols              int
 	rows              int
-	origTerm          *syscall.Termios
 	isRunning         bool
-	dragStart         *DragPoint
-	compositors       map[string]*ANSICompositor
+	compositorMgr     *CompositorManager
 	sysStatsCollector *sysstats.Collector
 	disconnectMsg     string
 }
@@ -75,10 +73,13 @@ func NewClientWithConfig(socketPath, sessionName string, cfg *config.Config) *Cl
 		statsCol = sysstats.NewCollector(2 * time.Second)
 	}
 
+	mouseEnable := cfg.General.MouseSupport
+
 	return &Client{
 		SocketPath:        socketPath,
 		SessionName:       sessionName,
 		Config:            cfg,
+		term:              NewTerminalDriver(mouseEnable),
 		inputHandler:      handler,
 		mouseHandler:      NewMouseHandler(),
 		dispatcher:        NewActionDispatcher(),
@@ -87,7 +88,7 @@ func NewClientWithConfig(socketPath, sessionName string, cfg *config.Config) *Cl
 		helpModal:         NewHelpModal(),
 		scrollback:        NewScrollbackViewer(),
 		chrome:            NewChromeRenderer(cfg, statsCol),
-		compositors:       make(map[string]*ANSICompositor),
+		compositorMgr:     NewCompositorManager(),
 		sysStatsCollector: statsCol,
 	}
 }
@@ -106,35 +107,25 @@ func (c *Client) RunWithConn(conn net.Conn) error {
 	c.conn = conn
 	defer conn.Close()
 
-	// Query terminal size
-	cols, rows, err := getTermSize()
-	if err != nil {
-		cols, rows = 80, 24
-	}
+	cols, rows := c.term.Size()
+	c.mu.Lock()
 	c.cols = cols
 	c.rows = rows
+	c.mu.Unlock()
 
-	// Put terminal into raw mode
-	oldState, err := enableRawMode(int(os.Stdin.Fd()))
-	if err != nil {
+	if err := c.term.EnterRawMode(); err != nil {
 		return fmt.Errorf("enable raw mode: %w", err)
 	}
-	c.origTerm = oldState
-	defer c.restoreTerminal()
+	defer c.term.Restore()
 
-	c.isRunning = true
-
-	// Clear screen and enter alternate screen buffer with full scroll margins
-	fmt.Print("\033[?1049h\033[H\033[2J\033[r")
-	if c.Config == nil || c.Config.General.MouseSupport {
-		fmt.Print("\033[?1000h\033[?1002h\033[?1006h")
-	}
+	c.setRunning(true)
+	c.term.EnterAltScreen()
 
 	// Send Attach Envelope
 	attachData, _ := json.Marshal(protocol.AttachPayload{
 		SessionName: c.SessionName,
-		Cols:        c.cols,
-		Rows:        c.rows,
+		Cols:        cols,
+		Rows:        rows,
 		Term:        os.Getenv("TERM"),
 	})
 	if err := protocol.WriteEnvelope(conn, protocol.Envelope{
@@ -144,38 +135,7 @@ func (c *Client) RunWithConn(conn net.Conn) error {
 		return fmt.Errorf("attach: %w", err)
 	}
 
-	// Handle termination signals to cleanly restore terminal raw mode on Linux/macOS
-	termSigCh := make(chan os.Signal, 1)
-	signal.Notify(termSigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-	go func() {
-		<-termSigCh
-		c.restoreTerminal()
-		os.Exit(0)
-	}()
-
-	// Handle SIGWINCH (terminal resize)
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGWINCH)
-	go func() {
-		for range sigCh {
-			nc, nr, err := getTermSize()
-			if err == nil {
-				c.mu.Lock()
-				c.cols = nc
-				c.rows = nr
-				c.mu.Unlock()
-
-				// Clear terminal screen and ensure full scroll margins on resize to eliminate stale borders
-				os.Stdout.WriteString("\033[H\033[2J\033[r")
-
-				rp, _ := json.Marshal(protocol.ResizePayload{Cols: nc, Rows: nr})
-				_ = protocol.WriteEnvelope(conn, protocol.Envelope{
-					Type:    protocol.MsgResize,
-					Payload: rp,
-				})
-			}
-		}
-	}()
+	c.watchSignals(conn)
 
 	// Daemon -> Client read loop
 	go c.readDaemonLoop()
@@ -192,13 +152,57 @@ func (c *Client) RunWithConn(conn net.Conn) error {
 	return c.readStdinLoop()
 }
 
+func (c *Client) setRunning(v bool) {
+	c.mu.Lock()
+	c.isRunning = v
+	c.mu.Unlock()
+}
+
+func (c *Client) isClientRunning() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.isRunning
+}
+
+func (c *Client) watchSignals(conn net.Conn) {
+	// Handle termination signals to cleanly restore terminal raw mode
+	termSigCh := make(chan os.Signal, 1)
+	signal.Notify(termSigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	go func() {
+		<-termSigCh
+		c.term.Restore()
+		os.Exit(0)
+	}()
+
+	// Handle SIGWINCH (terminal resize)
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGWINCH)
+	go func() {
+		for range sigCh {
+			nc, nr := c.term.Size()
+			c.mu.Lock()
+			c.cols = nc
+			c.rows = nr
+			c.mu.Unlock()
+
+			c.term.ClearScreen()
+
+			rp, _ := json.Marshal(protocol.ResizePayload{Cols: nc, Rows: nr})
+			_ = protocol.WriteEnvelope(conn, protocol.Envelope{
+				Type:    protocol.MsgResize,
+				Payload: rp,
+			})
+		}
+	}()
+}
+
 func (c *Client) readDaemonLoop() {
 	reader := protocol.NewEnvelopeReader(c.conn)
 	for {
 		env, err := reader.Read()
 		if err != nil {
-			if c.isRunning {
-				c.restoreTerminal()
+			if c.isClientRunning() {
+				c.term.Restore()
 				c.mu.Lock()
 				msg := c.disconnectMsg
 				c.mu.Unlock()
@@ -259,72 +263,16 @@ func (c *Client) readDaemonLoop() {
 // moves and text from the pane shell land strictly within that pane's viewport.
 func (c *Client) rewriteFrameForPane(paneID string, ansi []byte) []byte {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	state := c.lastState
 	cols := c.cols
 	rows := c.rows
+	mgr := c.compositorMgr
+	c.mu.Unlock()
 
-	hasBorders := len(state.Panes) > 1 && !state.IsMonocle
-
-	// Locate target pane by ID, fallback to active pane
-	var target *protocol.PaneInfo
-	for i := range state.Panes {
-		if state.Panes[i].ID == paneID {
-			target = &state.Panes[i]
-			break
-		}
+	if mgr == nil {
+		return ansi
 	}
-	if target == nil {
-		for i := range state.Panes {
-			if state.Panes[i].IsActive {
-				target = &state.Panes[i]
-				break
-			}
-		}
-	}
-
-	// In monocle mode, do not render frames for inactive/hidden background panes
-	if state.IsMonocle && target != nil && !target.IsActive {
-		return nil
-	}
-
-	offX, offY, w, h := 1, 2, cols, rows-2
-	targetKey := "default"
-	if target != nil {
-		targetKey = target.ID
-		if hasBorders {
-			offX = target.X + 2
-			offY = target.Y + 2
-			w = target.W - 2
-			h = target.H - 2
-		} else {
-			offX = target.X + 1
-			offY = target.Y + 1
-			w = target.W
-			h = target.H
-		}
-	}
-	if w < 1 {
-		w = 1
-	}
-	if h < 1 {
-		h = 1
-	}
-
-	if c.compositors == nil {
-		c.compositors = make(map[string]*ANSICompositor)
-	}
-
-	comp, ok := c.compositors[targetKey]
-	if !ok || comp == nil {
-		comp = NewANSICompositor(offX, offY, w, h)
-		c.compositors[targetKey] = comp
-	} else {
-		comp.UpdateBounds(offX, offY, w, h)
-	}
-
-	return comp.Rewrite(ansi)
+	return mgr.Rewrite(state, cols, rows, paneID, ansi)
 }
 
 func (c *Client) rewriteFrame(ansi []byte) []byte {
@@ -351,7 +299,10 @@ func (c *Client) readStdinLoop() error {
 		}
 
 		// Dismiss help modal on any keypress
-		if c.helpModal.IsVisible() {
+		c.mu.Lock()
+		helpOpen := c.helpModal.IsVisible()
+		c.mu.Unlock()
+		if helpOpen {
 			c.closeHelpModal()
 			continue
 		}
@@ -383,44 +334,30 @@ func (c *Client) readStdinLoop() error {
 	}
 }
 
-func (c *Client) detach() {
-	_ = protocol.WriteEnvelope(c.conn, protocol.Envelope{
-		Type: protocol.MsgDetach,
-	})
-	c.mu.Lock()
-	c.isRunning = false
-	c.mu.Unlock()
-	c.restoreTerminal()
-	fmt.Printf("\n[dajimux: detached from session '%s']\n", c.SessionName)
+func (c *Client) exitWithEnvelope(env protocol.Envelope, notice string) {
+	_ = protocol.WriteEnvelope(c.conn, env)
+	c.setRunning(false)
+	c.term.Restore()
+	fmt.Printf("\n[dajimux: %s]\n", notice)
 	os.Exit(0)
+}
+
+func (c *Client) detach() {
+	c.exitWithEnvelope(protocol.Envelope{Type: protocol.MsgDetach}, fmt.Sprintf("detached from session '%s'", c.SessionName))
 }
 
 func (c *Client) killSession() {
 	payload, _ := json.Marshal(protocol.KillSessionRequest{
 		SessionName: c.SessionName,
 	})
-	_ = protocol.WriteEnvelope(c.conn, protocol.Envelope{
+	c.exitWithEnvelope(protocol.Envelope{
 		Type:    protocol.MsgKillSession,
 		Payload: payload,
-	})
-	c.mu.Lock()
-	c.isRunning = false
-	c.mu.Unlock()
-	c.restoreTerminal()
-	fmt.Printf("\n[dajimux: session '%s' terminated]\n", c.SessionName)
-	os.Exit(0)
+	}, fmt.Sprintf("session '%s' terminated", c.SessionName))
 }
 
 func (c *Client) stopServer() {
-	_ = protocol.WriteEnvelope(c.conn, protocol.Envelope{
-		Type: protocol.MsgStopServer,
-	})
-	c.mu.Lock()
-	c.isRunning = false
-	c.mu.Unlock()
-	c.restoreTerminal()
-	fmt.Println("\n[dajimux: daemon stopped]")
-	os.Exit(0)
+	c.exitWithEnvelope(protocol.Envelope{Type: protocol.MsgStopServer}, "daemon stopped")
 }
 
 func (c *Client) enterScrollback() {
@@ -442,15 +379,11 @@ func (c *Client) enterScrollback() {
 func (c *Client) exitScrollback() {
 	c.mu.Lock()
 	c.scrollback.Clear()
+	state := c.lastState
 	c.mu.Unlock()
 	c.sendAction(protocol.ActionModeChange, map[string]string{"target": string(protocol.ModeNormal)})
-	c.renderChrome(c.lastState)
-	req := protocol.ActionPayload{Action: protocol.ActionRedraw}
-	reqData, _ := json.Marshal(req)
-	_ = protocol.WriteEnvelope(c.conn, protocol.Envelope{
-		Type:    protocol.MsgAction,
-		Payload: reqData,
-	})
+	c.renderChrome(state)
+	c.SendAction(protocol.ActionRedraw, nil)
 }
 
 // findWorkspaceFromHeaderClick calculates which workspace tab was clicked in row 1.
@@ -654,8 +587,13 @@ func (c *Client) renderChrome(state protocol.LayoutStatePayload) {
 	rows := c.rows
 	inPrefix := c.inputHandler != nil && c.inputHandler.InPrefix()
 	leaderHint := c.getLeaderHint()
-	compositors := c.compositors
+	mgr := c.compositorMgr
 	c.mu.Unlock()
+
+	var compositors map[string]*ANSICompositor
+	if mgr != nil {
+		compositors = mgr.Snapshot()
+	}
 
 	out, sizeChanged := c.chrome.Render(state, cols, rows, inPrefix, leaderHint, compositors)
 	os.Stdout.WriteString(out)
@@ -762,6 +700,7 @@ func (c *Client) closePalette() {
 	if c.inputHandler != nil {
 		c.inputHandler.CurrentMode = protocol.ModeNormal
 	}
+	state := c.lastState
 	c.mu.Unlock()
 
 	if eraseSeq, ok := c.paletteView.Clear(); ok {
@@ -769,19 +708,16 @@ func (c *Client) closePalette() {
 	}
 
 	c.sendAction(protocol.ActionModeChange, map[string]string{"target": string(protocol.ModeNormal)})
-	c.renderChrome(c.lastState)
-
-	// Send redraw action to daemon to immediately repaint pane contents
-	req := protocol.ActionPayload{Action: protocol.ActionRedraw}
-	reqData, _ := json.Marshal(req)
-	_ = protocol.WriteEnvelope(c.conn, protocol.Envelope{
-		Type:    protocol.MsgAction,
-		Payload: reqData,
-	})
+	c.renderChrome(state)
+	c.SendAction(protocol.ActionRedraw, nil)
 }
 
 func (c *Client) toggleHelpModal() {
-	if c.helpModal.Toggle() {
+	c.mu.Lock()
+	visible := c.helpModal.Toggle()
+	c.mu.Unlock()
+
+	if visible {
 		c.renderHelpModal()
 	} else {
 		c.closeHelpModal()
@@ -789,116 +725,22 @@ func (c *Client) toggleHelpModal() {
 }
 
 func (c *Client) closeHelpModal() {
-	c.helpModal.Hide()
 	c.mu.Lock()
+	c.helpModal.Hide()
 	state := c.lastState
 	c.mu.Unlock()
 
-	// Clear the screen and redraw chrome and panes
-	fmt.Print("\033[H\033[2J\033[r")
+	c.term.ClearScreen()
 	c.renderChrome(state)
-
-	// Request redraw from daemon to immediately repaint pane contents
-	req := protocol.ActionPayload{Action: protocol.ActionRedraw}
-	reqData, _ := json.Marshal(req)
-	_ = protocol.WriteEnvelope(c.conn, protocol.Envelope{
-		Type:    protocol.MsgAction,
-		Payload: reqData,
-	})
+	c.SendAction(protocol.ActionRedraw, nil)
 }
 
 func (c *Client) renderHelpModal() {
 	c.mu.Lock()
 	cols := c.cols
 	rows := c.rows
+	out := c.helpModal.Render(cols, rows)
 	c.mu.Unlock()
 
-	os.Stdout.WriteString(c.helpModal.Render(cols, rows))
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func (c *Client) restoreTerminal() {
-	if c.origTerm != nil {
-		disableRawMode(int(os.Stdin.Fd()), c.origTerm)
-		c.origTerm = nil
-	}
-	// Disable mouse tracking
-	fmt.Print("\033[?1006l\033[?1002l\033[?1000l")
-	// Reset keypad to numeric mode
-	fmt.Print("\033>")
-	// Reset scrolling region to full screen
-	fmt.Print("\033[r")
-	// Exit alternate screen buffer
-	fmt.Print("\033[?1049l\033[?25h")
-}
-
-func getTermSize() (int, int, error) {
-	var ws struct {
-		Rows    uint16
-		Cols    uint16
-		Xpixels uint16
-		Ypixels uint16
-	}
-	// Try standard descriptors in order (stdout, stdin, stderr)
-	for _, f := range []*os.File{os.Stdout, os.Stdin, os.Stderr} {
-		_, _, errno := syscall.Syscall(
-			syscall.SYS_IOCTL,
-			f.Fd(),
-			syscall.TIOCGWINSZ,
-			uintptr(unsafe.Pointer(&ws)),
-		)
-		if errno == 0 && ws.Cols > 0 && ws.Rows > 0 {
-			return int(ws.Cols), int(ws.Rows), nil
-		}
-	}
-
-	// Fallback to directly querying /dev/tty on Unix/Linux
-	if tty, err := os.Open("/dev/tty"); err == nil {
-		defer tty.Close()
-		_, _, errno := syscall.Syscall(
-			syscall.SYS_IOCTL,
-			tty.Fd(),
-			syscall.TIOCGWINSZ,
-			uintptr(unsafe.Pointer(&ws)),
-		)
-		if errno == 0 && ws.Cols > 0 && ws.Rows > 0 {
-			return int(ws.Cols), int(ws.Rows), nil
-		}
-	}
-
-	return 80, 24, nil
-}
-
-func enableRawMode(fd int) (*syscall.Termios, error) {
-	var oldState syscall.Termios
-	if err := getTermios(fd, &oldState); err != nil {
-		return nil, err
-	}
-
-	raw := oldState
-	// Input modes: no break, no CR to NL, no parity check, no strip char, no start/stop output control
-	raw.Iflag &^= syscall.BRKINT | syscall.ICRNL | syscall.INPCK | syscall.ISTRIP | syscall.IXON
-	// Output modes: disable post-processing
-	raw.Oflag &^= syscall.OPOST
-	// Control modes: set 8 bit chars
-	raw.Cflag |= syscall.CS8
-	// Local modes: echo off, canonical off, no extended input processing, no signal chars (^Z,^C)
-	raw.Lflag &^= syscall.ECHO | syscall.ICANON | syscall.IEXTEN | syscall.ISIG
-	raw.Cc[syscall.VMIN] = 1
-	raw.Cc[syscall.VTIME] = 0
-
-	if err := setTermios(fd, &raw); err != nil {
-		return nil, err
-	}
-	return &oldState, nil
-}
-
-func disableRawMode(fd int, oldState *syscall.Termios) error {
-	return setTermios(fd, oldState)
+	os.Stdout.WriteString(out)
 }
