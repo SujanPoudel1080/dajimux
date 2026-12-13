@@ -9,6 +9,7 @@ pkgbase = dajimux
 	makedepends = go
 	depends = glibc
 	conflicts = dajimux-bin
+	options = !debug
 	source = dajimux-0.2.3.tar.gz::https://github.com/SujanPoudel1080/dajimux/archive/refs/tags/v0.2.3.tar.gz
 	sha256sums = 73b38fff0278c898fb8e9b3ee1ff4fb58ef81033bb6d696af1483888f38aa856
 

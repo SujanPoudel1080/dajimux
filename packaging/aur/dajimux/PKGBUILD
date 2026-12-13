@@ -9,6 +9,7 @@ license=('MIT')
 depends=('glibc')
 makedepends=('go')
 conflicts=('dajimux-bin')
+options=('!debug')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('73b38fff0278c898fb8e9b3ee1ff4fb58ef81033bb6d696af1483888f38aa856')
 
