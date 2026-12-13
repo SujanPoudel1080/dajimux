@@ -81,9 +81,13 @@ jobs:
           sudo -u builder makepkg --cleanbuild --noconfirm
           pacman -U --noconfirm ./*.pkg.tar.zst
           dajimux version
-          pacman -Ql "${{ matrix.pkg }}"
-          set -x
-          test -f /usr/share/man/man1/dajimux.1.gz
-          test -f /usr/share/bash-completion/completions/dajimux
-          test -f /usr/share/zsh/site-functions/_dajimux
-          test -f /usr/share/fish/vendor_completions.d/dajimux.fish
+          # The Arch image skips extracting man pages (NoExtract), so check the
+          # package's file list rather than the filesystem.
+          files="$(pacman -Qlq "${{ matrix.pkg }}")"
+          for f in /usr/bin/dajimux \
+                   /usr/share/man/man1/dajimux.1.gz \
+                   /usr/share/bash-completion/completions/dajimux \
+                   /usr/share/zsh/site-functions/_dajimux \
+                   /usr/share/fish/vendor_completions.d/dajimux.fish; do
+            grep -qx "$f" <<<"$files" || { echo "missing from package: $f"; exit 1; }
+          done
