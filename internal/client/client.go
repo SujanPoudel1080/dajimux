@@ -68,6 +68,9 @@ func NewClientWithConfig(socketPath, sessionName string, cfg *config.Config) *Cl
 	}
 	handler.SetPrefixMode(cfg.Input.PrefixMode, cfg.Input.CustomLeader)
 
+	paletteView := NewPaletteOverlay()
+	paletteView.SetTheme(cfg.Theme.PaletteBg, cfg.Theme.PaletteSelectedBg)
+
 	var statsCol *sysstats.Collector
 	if cfg.General.ShowSystemStats {
 		statsCol = sysstats.NewCollector(2 * time.Second)
@@ -84,7 +87,7 @@ func NewClientWithConfig(socketPath, sessionName string, cfg *config.Config) *Cl
 		mouseHandler:      NewMouseHandler(),
 		dispatcher:        NewActionDispatcher(),
 		palette:           NewPalette(),
-		paletteView:       NewPaletteOverlay(),
+		paletteView:       paletteView,
 		helpModal:         NewHelpModal(),
 		scrollback:        NewScrollbackViewer(),
 		chrome:            NewChromeRenderer(cfg, statsCol),

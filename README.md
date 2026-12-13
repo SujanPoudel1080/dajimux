@@ -217,7 +217,7 @@ theme:
   status_bar_bg: "darkgray"    # darkgray, black, gray, navy, blue
   status_bar_fg: "white"
   palette_bg: "darkgray"
-  palette_selected_bg: "gray"
+  palette_selected_bg: "blue"
 ```
 
 ## Architecture

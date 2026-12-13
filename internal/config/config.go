@@ -66,7 +66,7 @@ func DefaultConfig() *Config {
 			StatusBarBg:       "\033[48;5;236m",       // Dark Gray
 			StatusBarFg:       "\033[38;5;250m",       // Light Gray
 			PaletteBg:         "\033[48;5;235m",       // Deeper Gray
-			PaletteSelectedBg: "\033[48;5;238m\033[1m",// Highlight Gray
+			PaletteSelectedBg: "\033[48;5;24m",       // Blue
 		},
 	}
 }
@@ -270,7 +270,7 @@ theme:
   # Command palette background: darkgray, black
   palette_bg: "darkgray"
   # Command palette selected item background: gray, blue, navy
-  palette_selected_bg: "gray"
+  palette_selected_bg: "blue"
 `
 
 	if err := os.WriteFile(path, []byte(template), 0644); err != nil {
