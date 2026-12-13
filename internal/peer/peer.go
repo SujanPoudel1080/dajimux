@@ -1,6 +1,7 @@
 package peer
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +19,14 @@ type Handshake struct {
 	Token    string `json:"token"`
 	Version  string `json:"version"`
 }
+
+// ErrNoToken is returned when a server is asked to listen without a token.
+// A peer tunnel grants full control of the local daemon (it can type into
+// and read every pane), so an unauthenticated listener is never allowed.
+var ErrNoToken = errors.New("peer listener requires a non-empty token")
+
+// MinTokenLength is the shortest token the CLI accepts without a warning.
+const MinTokenLength = 16
 
 // Server exposes local daemon sessions to authenticated remote peers.
 type Server struct {
@@ -48,6 +57,9 @@ func (s *Server) Listen() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if s.Token == "" {
+		return ErrNoToken
+	}
 	ln, err := net.Listen("tcp", s.Addr)
 	if err != nil {
 		return fmt.Errorf("peer listen: %w", err)
@@ -121,7 +133,7 @@ func (s *Server) handlePeer(conn net.Conn) {
 		return
 	}
 
-	if s.Token != "" && hs.Token != s.Token {
+	if !s.tokenMatches(hs.Token) {
 		_ = protocol.WriteEnvelope(conn, protocol.Envelope{
 			Type:    protocol.MsgError,
 			Payload: []byte(`"unauthorized: invalid peer token"`),
@@ -146,6 +158,29 @@ func (s *Server) handlePeer(conn net.Conn) {
 	if s.OnTunnel != nil {
 		s.OnTunnel(hs.NodeName, conn)
 	}
+}
+
+// tokenMatches compares in constant time, so response timing does not leak
+// how much of a guessed token was correct. An empty server token matches
+// nothing.
+func (s *Server) tokenMatches(got string) bool {
+	if s.Token == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(got), []byte(s.Token)) == 1
+}
+
+// IsLoopback reports whether addr (host:port) binds only to this machine.
+func IsLoopback(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // Close stops the peer listener.

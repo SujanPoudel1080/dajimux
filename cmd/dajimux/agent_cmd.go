@@ -181,7 +181,7 @@ func runPeerCmd(args []string) {
 	switch sub {
 	case "listen":
 		fs := flag.NewFlagSet("peer listen", flag.ExitOnError)
-		addr := fs.String("addr", ":7474", "Peering TCP address to listen on")
+		addr := fs.String("addr", "127.0.0.1:7474", "Peering TCP address to listen on (use 0.0.0.0:7474 to accept remote peers)")
 		token := fs.String("token", os.Getenv("DAJIMUX_PEER_TOKEN"), "Secret authentication token")
 		nodeName := fs.String("name", "", "Node identifier")
 		sockPath := fs.String("socket", daemon.DefaultSocketPath(), "Path to local daemon socket")
@@ -193,6 +193,21 @@ func runPeerCmd(args []string) {
 				hostname = "dajimux-host"
 			}
 			*nodeName = hostname
+		}
+
+		if *token == "" {
+			fmt.Fprintln(os.Stderr, "Refusing to listen without a token: a peer can type into and read every pane.")
+			fmt.Fprintln(os.Stderr, "Set one with --token or DAJIMUX_PEER_TOKEN, for example:")
+			fmt.Fprintln(os.Stderr, "  export DAJIMUX_PEER_TOKEN=\"$(openssl rand -hex 32)\"")
+			os.Exit(1)
+		}
+		if len(*token) < peer.MinTokenLength {
+			fmt.Fprintf(os.Stderr, "Warning: peer token is shorter than %d characters and may be guessable.\n", peer.MinTokenLength)
+		}
+		if !peer.IsLoopback(*addr) {
+			fmt.Fprintln(os.Stderr, "Warning: peer traffic, including the token, is not encrypted.")
+			fmt.Fprintln(os.Stderr, "Only expose this port on a trusted network, or keep the default 127.0.0.1 and use an SSH tunnel:")
+			fmt.Fprintln(os.Stderr, "  ssh -N -L 7474:127.0.0.1:7474 <this-host>")
 		}
 
 		if !isDaemonRunning(*sockPath) {
