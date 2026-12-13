@@ -68,24 +68,30 @@ go install github.com/SujanPoudel1080/dajimux/cmd/dajimux@latest
 ---
 
 ### 5. Arch Linux (AUR)
-Create an AUR package `dajimux-bin` using the prebuilt release binaries:
+Two packages live in `packaging/aur/`, each with a `PKGBUILD` and `.SRCINFO`:
+
+| Package | Installs |
+| :--- | :--- |
+| `dajimux-bin` | The prebuilt release archive for `x86_64` / `aarch64` |
+| `dajimux` | A build from the tagged source archive (needs `go`) |
+
+Both install the binary, man page, licence and bash/zsh/fish completions, and conflict with each other. CI builds and installs both with `makepkg` in an Arch Linux container and checks that `.SRCINFO` matches the `PKGBUILD`.
+
+After each release, bump both packages to the new version with real checksums:
 
 ```bash
-# PKGBUILD snippet
-pkgname=dajimux-bin
-pkgver=0.1.0
-pkgrel=1
-pkgdesc="Modern terminal multiplexer and window manager with Vim ergonomics"
-arch=('x86_64' 'aarch64')
-url="https://github.com/SujanPoudel1080/dajimux"
-license=('MIT')
-source_x86_64=("https://github.com/SujanPoudel1080/dajimux/releases/download/v${pkgver}/dajimux_${pkgver}_linux_amd64.tar.gz")
-source_aarch64=("https://github.com/SujanPoudel1080/dajimux/releases/download/v${pkgver}/dajimux_${pkgver}_linux_arm64.tar.gz")
-
-package() {
-    install -Dm755 "${srcdir}/dajimux" "${pkgdir}/usr/bin/dajimux"
-}
+scripts/update_aur.sh 0.2.4
 ```
+
+**First-time AUR publication** (needs an AUR account with your SSH key):
+
+```bash
+git clone ssh://aur@aur.archlinux.org/dajimux-bin.git aur-dajimux-bin
+cp packaging/aur/dajimux-bin/{PKGBUILD,.SRCINFO} aur-dajimux-bin/
+cd aur-dajimux-bin && git add PKGBUILD .SRCINFO && git commit -m "Initial import: 0.2.3" && git push
+```
+
+Repeat with `dajimux.git` for the source package. Later releases: run the bump script, copy both files across, commit and push.
 
 ---
 
