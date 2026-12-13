@@ -5,6 +5,8 @@
 #   curl -fsSL https://raw.githubusercontent.com/SujanPoudel1080/dajimux/main/install.sh | bash
 # Or with a specific version:
 #   curl -fsSL https://raw.githubusercontent.com/SujanPoudel1080/dajimux/main/install.sh | VERSION=v0.2.1 bash
+# The download is always checked against the release's checksums.txt and the
+# install aborts on any mismatch. DAJIMUX_SKIP_CHECKSUM=1 disables this.
 # ==============================================================================
 
 set -euo pipefail
@@ -64,6 +66,59 @@ detect_arch() {
     esac
 }
 
+# Download a URL to a file with curl or wget. Fails on HTTP errors.
+download() {
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$1" -o "$2"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO "$2" "$1"
+    else
+        return 1
+    fi
+}
+
+# Print the SHA-256 of a file using whichever tool is available.
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 -r "$1" | awk '{print $1}'
+    else
+        return 1
+    fi
+}
+
+# Verify the archive against the release's checksums.txt. Any failure aborts
+# the install: this script is piped into a shell, so an unverified binary must
+# never be installed. DAJIMUX_SKIP_CHECKSUM=1 bypasses it (not recommended).
+verify_checksum() {
+    local archive="$1" name="$2" sums="$3" expected actual
+    if [ "${DAJIMUX_SKIP_CHECKSUM:-0}" = "1" ]; then
+        log_warn "DAJIMUX_SKIP_CHECKSUM=1: skipping checksum verification."
+        return 0
+    fi
+    if ! download "$CHECKSUM_URL" "$sums"; then
+        log_error "Could not download checksums.txt for ${TAG}; refusing to install an unverified binary."
+        exit 1
+    fi
+    expected="$(awk -v f="$name" '$2 == f || $2 == "*"f {print $1; exit}' "$sums")"
+    if [ -z "$expected" ]; then
+        log_error "No checksum listed for ${name} in checksums.txt; refusing to install."
+        exit 1
+    fi
+    if ! actual="$(sha256_of "$archive")"; then
+        log_error "No SHA-256 tool found (sha256sum, shasum or openssl); cannot verify the download."
+        exit 1
+    fi
+    if [ "$expected" != "$actual" ]; then
+        log_error "Checksum mismatch for ${name}: expected ${expected}, got ${actual}. Aborting."
+        exit 1
+    fi
+    log_success "Checksum verified."
+}
+
 # 3. Resolve Target Version
 get_latest_version() {
     local latest
@@ -115,22 +170,8 @@ main() {
         exit 1
     fi
 
-    # Verify checksum if checksums.txt is downloadable
     log_info "Verifying SHA256 checksum..."
-    CHECKSUM_FILE="${TMP_DIR}/checksums.txt"
-    if curl -fsSL "$CHECKSUM_URL" -o "$CHECKSUM_FILE" 2>/dev/null; then
-        (
-            cd "$TMP_DIR"
-            if command -v sha256sum >/dev/null 2>&1; then
-                grep "${TAR_NAME}" checksums.txt | sha256sum --check --status 2>/dev/null || log_warn "Checksum verification skipped or failed."
-            elif command -v shasum >/dev/null 2>&1; then
-                grep "${TAR_NAME}" checksums.txt | shasum -a 256 --check --status 2>/dev/null || log_warn "Checksum verification skipped or failed."
-            fi
-        )
-        log_success "Checksum verified."
-    else
-        log_warn "Checksums file not found or release not finalized. Proceeding with caution."
-    fi
+    verify_checksum "${TMP_DIR}/${TAR_NAME}" "${TAR_NAME}" "${TMP_DIR}/checksums.txt"
 
     log_info "Extracting ${TAR_NAME}..."
     tar -xzf "${TMP_DIR}/${TAR_NAME}" -C "${TMP_DIR}"
