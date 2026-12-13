@@ -5,17 +5,37 @@ import (
 	"strings"
 )
 
+// Default palette colours, used when the theme leaves them unset.
+const (
+	defaultPaletteBg         = "\033[48;5;235m" // deeper grey
+	defaultPaletteSelectedBg = "\033[48;5;24m"  // blue
+)
+
 // PaletteOverlay manages layout positioning, rendering, and clearing of the floating palette overlay.
 type PaletteOverlay struct {
 	prevX int
 	prevY int
 	prevW int
 	prevH int
+
+	bg         string // background escape for the box
+	selectedBg string // background escape for the highlighted row
 }
 
-// NewPaletteOverlay creates a new palette overlay renderer.
+// NewPaletteOverlay creates a new palette overlay renderer with default colours.
 func NewPaletteOverlay() *PaletteOverlay {
-	return &PaletteOverlay{}
+	return &PaletteOverlay{bg: defaultPaletteBg, selectedBg: defaultPaletteSelectedBg}
+}
+
+// SetTheme applies the theme's palette_bg and palette_selected_bg escapes.
+// Empty values keep the current colour.
+func (p *PaletteOverlay) SetTheme(bg, selectedBg string) {
+	if bg != "" {
+		p.bg = bg
+	}
+	if selectedBg != "" {
+		p.selectedBg = selectedBg
+	}
 }
 
 // Clear returns the ANSI sequence to erase the previously drawn palette bounding box.
@@ -82,7 +102,7 @@ func (p *PaletteOverlay) Render(pal *Palette, cols, rows int) string {
 	p.prevH = boxHeight
 
 	// Palette Border & Colors
-	bg := "\033[48;5;235m"
+	bg := p.bg
 	fg := "\033[38;5;255m"
 	borderFg := "\033[38;5;51m"
 	reset := "\033[0m"
@@ -135,7 +155,7 @@ func (p *PaletteOverlay) Render(pal *Palette, cols, rows int) string {
 			lineFg := fg
 			if itemIdx == pal.SelectedIndex {
 				prefix = "> "
-				lineBg = "\033[48;5;24m"
+				lineBg = p.selectedBg
 				lineFg = "\033[1m\033[38;5;255m"
 			}
 

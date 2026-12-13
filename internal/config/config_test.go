@@ -72,3 +72,21 @@ theme:
 		t.Errorf("expected show_system_stats false, got true")
 	}
 }
+
+func TestLoadPaletteColours(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	data := "theme:\n  palette_bg: \"navy\"\n  palette_selected_bg: \"gray\"\n"
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Theme.PaletteBg != "\033[48;5;17m" {
+		t.Errorf("palette_bg navy: got %q", cfg.Theme.PaletteBg)
+	}
+	if cfg.Theme.PaletteSelectedBg != "\033[48;5;238m" {
+		t.Errorf("palette_selected_bg gray: got %q", cfg.Theme.PaletteSelectedBg)
+	}
+}
