@@ -25,12 +25,22 @@ jobs:
           go-version: '1.24'
           check-latest: true
 
+      - name: Check Homebrew tap token
+        env:
+          TAP_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::warning title=Homebrew tap not updated::TAP_GITHUB_TOKEN secret is not set, so Formula/dajimux.rb in homebrew-tap will not be updated. Add a token with write access to SujanPoudel1080/homebrew-tap as the TAP_GITHUB_TOKEN repository secret."
+          fi
+
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v6
         with:
           distribution: goreleaser
-          version: latest
+          version: "~> v2"
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+          # Only the dedicated tap token can push to the homebrew-tap repository;
+          # GITHUB_TOKEN is scoped to this repository and made every release fail.
+          HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}

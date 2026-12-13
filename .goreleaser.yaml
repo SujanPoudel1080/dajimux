@@ -28,7 +28,7 @@ builds:
 archives:
   - id: default
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
-    format: tar.gz
+    formats: [tar.gz]
     files:
       - README.md
       - LICENSE
@@ -58,6 +58,10 @@ brews:
       name: homebrew-tap
       branch: main
       token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    # Without a tap token the formula is still built (in dist/) but not pushed,
+    # so the rest of the release succeeds. The default GITHUB_TOKEN cannot
+    # push to another repository.
+    skip_upload: '{{ if index .Env "HOMEBREW_TAP_GITHUB_TOKEN" }}false{{ else }}true{{ end }}'
     directory: Formula
     homepage: https://github.com/SujanPoudel1080/dajimux
     description: "Modern terminal multiplexer and window manager with Vim ergonomics, Kitty graphics, and AI mesh"
