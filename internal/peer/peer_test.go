@@ -2,6 +2,7 @@ package peer
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net"
 	"testing"
@@ -160,5 +161,58 @@ func TestTunnelToUnix(t *testing.T) {
 
 	if !bytes.Equal(buf, msg) {
 		t.Fatalf("expected echo %q, got %q", string(msg), string(buf))
+	}
+}
+
+func TestListenRequiresToken(t *testing.T) {
+	server := NewServer("127.0.0.1:0", "", "server", nil)
+	err := server.Listen()
+	if !errors.Is(err, ErrNoToken) {
+		if err == nil {
+			server.Close()
+		}
+		t.Fatalf("Listen() with empty token: got %v, want ErrNoToken", err)
+	}
+}
+
+func TestPeerEmptyClientTokenRejectedWithoutTunnel(t *testing.T) {
+	tunnelled := make(chan struct{}, 1)
+	server := NewServer("127.0.0.1:0", "correct-token", "server-box", func(string, net.Conn) {
+		tunnelled <- struct{}{}
+	})
+	if err := server.Listen(); err != nil {
+		t.Fatalf("server.Listen() error: %v", err)
+	}
+	defer server.Close()
+	go func() { _ = server.Serve() }()
+
+	for _, tok := range []string{"", "correct-toke", "correct-token-and-more"} {
+		conn, _, err := NewClient(server.ListenerAddr(), tok, "attacker").Connect()
+		if err == nil {
+			conn.Close()
+			t.Fatalf("token %q: expected auth error, got success", tok)
+		}
+	}
+	select {
+	case <-tunnelled:
+		t.Fatal("tunnel opened for an unauthenticated peer")
+	default:
+	}
+}
+
+func TestIsLoopback(t *testing.T) {
+	cases := map[string]bool{
+		"127.0.0.1:7474": true,
+		"localhost:7474": true,
+		"[::1]:7474":     true,
+		":7474":          false,
+		"0.0.0.0:7474":   false,
+		"10.0.0.5:7474":  false,
+		"garbage":        false,
+	}
+	for addr, want := range cases {
+		if got := IsLoopback(addr); got != want {
+			t.Errorf("IsLoopback(%q) = %v, want %v", addr, got, want)
+		}
 	}
 }

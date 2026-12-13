@@ -28,9 +28,9 @@ dajimux \- modern terminal multiplexer and agent mesh
 .br
 \fBdajimux\fR \fBpane capture\fR [\fB--pane\fR \fIPANE\fR] [\fB--lines\fR \fICOUNT\fR]
 .br
-\fBdajimux\fR \fBpeer listen\fR [\fB--port\fR \fIPORT\fR]
+\fBdajimux\fR \fBpeer listen\fR \fB--token\fR \fITOKEN\fR [\fB--addr\fR \fIHOST:PORT\fR]
 .br
-\fBdajimux\fR \fBpeer connect\fR \fIADDR\fR
+\fBdajimux\fR \fBpeer connect\fR \fIADDR\fR \fB--token\fR \fITOKEN\fR [\fISESSION\fR]
 .br
 \fBdajimux\fR \fBman\fR [\fB--raw\fR]
 .br
@@ -91,7 +91,7 @@ Send a message or payload to another pane or broadcast channel.
 Capture scrollback lines from a designated pane for inspection or indexing.
 .TP
 \fBpeer\fR \fBlisten\fR | \fBconnect\fR
-Enable distributed collaboration by sharing or connecting to a remote session.
+Share a session with, or connect to, a remote machine. A token is required (\fB--token\fR or \fBDAJIMUX_PEER_TOKEN\fR) because a peer can type into and read every pane. The listener binds to 127.0.0.1:7474 by default; traffic is not encrypted, so reach it through an SSH tunnel or expose it only on a trusted network.
 .TP
 \fBman\fR [\fB--raw\fR]
 Display the manual page formatted via system man viewer or print raw roff source.

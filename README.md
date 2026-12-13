@@ -21,7 +21,7 @@
 - **Kitty Graphics Protocol**:
   - Intercepts and translates `\x1b_G` graphic sequences so inline images render correctly within split panes.
 - **Cross-Machine Peering**:
-  - Authenticated TCP peer listener and client to bridge remote devboxes and sessions seamlessly.
+  - Token-authenticated TCP peer listener and client to bridge remote devboxes and sessions (loopback by default; pair with an SSH tunnel).
 - **Scrollback Vi-Mode & Clipboard**:
   - Per-pane history review with `k`/`j` line scrolling, `g`/`G` top/bottom jumps, and `y` OSC 52 clipboard copying.
 
@@ -113,11 +113,15 @@ dajimux msg send --target pane-2 "Schema migration completed"
 # Capture the last 50 lines of another pane
 dajimux pane capture --pane pane-1 --lines 50
 
-# Peering: Listen on a remote server
-dajimux peer listen --addr :7474 --token "my-secret-key"
+# Peering: Listen on a remote server (a token is required; binds to 127.0.0.1 by default)
+export DAJIMUX_PEER_TOKEN="$(openssl rand -hex 32)"
+dajimux peer listen
 
-# Peering: Connect from your laptop to the remote server session
-dajimux peer connect remote.devbox.internal:7474 --token "my-secret-key" main
+# Peering: From your laptop, tunnel over SSH and connect with the same token
+ssh -N -L 7474:127.0.0.1:7474 remote.devbox.internal &
+dajimux peer connect 127.0.0.1:7474 --token "$DAJIMUX_PEER_TOKEN" main
+
+# Peer traffic is not encrypted. Only use --addr 0.0.0.0:7474 on a trusted network.
 ```
 
 ## Modal Navigation
