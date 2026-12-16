@@ -7,150 +7,101 @@ import (
 	"github.com/SujanPoudel1080/dajimux/internal/protocol"
 )
 
-type paneUpdate struct {
-	paneID string
-	data   []byte
+// watchedPane is a pane being streamed and how far the client has read.
+type watchedPane struct {
+	pane *Pane
+	pos  int64
 }
 
-type paneSub struct {
-	ch   chan []byte
-	stop chan struct{}
-}
-
-// paneStreamer multiplexes live ANSI output from visible panes in a session to a single client writer.
+// paneStreamer sends output from the visible panes of a session to one client.
+// It pulls from each pane's buffer at the client's own pace. A client that
+// falls too far behind gets a redraw of the screen instead of missing output.
 type paneStreamer struct {
-	writer     *protocol.EnvelopeWriter
-	session    *Session
-	updateCh   chan paneUpdate
-	subscribed map[string]*paneSub
+	writer   *protocol.EnvelopeWriter
+	session  *Session
+	attached func() bool
+	wake     chan struct{}
+	panes    map[string]*watchedPane
 }
 
-func newPaneStreamer(writer *protocol.EnvelopeWriter, s *Session) *paneStreamer {
+func newPaneStreamer(writer *protocol.EnvelopeWriter, s *Session, attached func() bool) *paneStreamer {
 	return &paneStreamer{
-		writer:     writer,
-		session:    s,
-		updateCh:   make(chan paneUpdate, 128),
-		subscribed: make(map[string]*paneSub),
+		writer:   writer,
+		session:  s,
+		attached: attached,
+		wake:     make(chan struct{}, 1),
+		panes:    make(map[string]*watchedPane),
 	}
 }
 
 func (ps *paneStreamer) run() {
-	ps.syncVisiblePanes()
 	defer ps.cleanup()
 
 	ticker := time.NewTicker(60 * time.Millisecond)
 	defer ticker.Stop()
 
 	for {
+		// Pick up panes shown by navigation, splits, closes, zoom and
+		// workspace switches.
+		ps.syncVisiblePanes()
+		if !ps.sendOutput() {
+			return
+		}
 		select {
-		case update, ok := <-ps.updateCh:
-			if !ok {
-				return
-			}
-			f := protocol.FrameUpdatePayload{
-				PaneID: update.paneID,
-				ANSI:   update.data,
-			}
-			payload, _ := json.Marshal(f)
-			if err := ps.writer.Write(protocol.Envelope{
-				Type:    protocol.MsgFrameUpdate,
-				PaneID:  update.paneID,
-				Payload: payload,
-			}); err != nil {
-				return
-			}
-
+		case <-ps.wake:
 		case <-ticker.C:
-			// Track visible pane changes from navigation, splits, closes, monocle, and workspace switches
-			ps.syncVisiblePanes()
+			if !ps.attached() {
+				return
+			}
 		}
 	}
 }
 
 func (ps *paneStreamer) syncVisiblePanes() {
-	currentVisible := ps.session.VisiblePanes()
-	visibleMap := make(map[string]*Pane, len(currentVisible))
-	for _, p := range currentVisible {
-		visibleMap[p.ID] = p
-		if _, ok := ps.subscribed[p.ID]; !ok {
-			ps.subscribe(p)
+	visible := make(map[string]bool)
+	for _, p := range ps.session.VisiblePanes() {
+		visible[p.ID] = true
+		if _, ok := ps.panes[p.ID]; !ok {
+			ps.panes[p.ID] = &watchedPane{pane: p, pos: -1}
+			p.Watch(ps.wake)
 		}
 	}
-	for pid := range ps.subscribed {
-		if _, ok := visibleMap[pid]; !ok {
-			ps.unsubscribe(pid)
+	for id, w := range ps.panes {
+		if !visible[id] {
+			w.pane.Unwatch(ps.wake)
+			delete(ps.panes, id)
 		}
 	}
 }
 
-func (ps *paneStreamer) subscribe(p *Pane) {
-	if p == nil {
-		return
-	}
-	if _, exists := ps.subscribed[p.ID]; exists {
-		return
-	}
-	subCh := make(chan []byte, 64)
-	stopCh := make(chan struct{})
-	ps.subscribed[p.ID] = &paneSub{ch: subCh, stop: stopCh}
-	p.AddListener(subCh)
-
-	go ps.forwardLoop(p.ID, subCh, stopCh)
-
-	// Flush recent ANSI replay buffer so client immediately renders existing shell state
-	if history := p.GetRawBuffer(); len(history) > 0 {
-		f := protocol.FrameUpdatePayload{
-			PaneID: p.ID,
-			ANSI:   history,
+// sendOutput forwards everything new and reports whether the client is alive.
+func (ps *paneStreamer) sendOutput() bool {
+	for id, w := range ps.panes {
+		out := w.pane.ReadFrom(w.pos)
+		w.pos = out.next
+		if len(out.data) == 0 {
+			continue
 		}
-		payload, _ := json.Marshal(f)
-		_ = ps.writer.Write(protocol.Envelope{
-			Type:    protocol.MsgFrameUpdate,
-			PaneID:  p.ID,
-			Payload: payload,
+		payload, _ := json.Marshal(protocol.FrameUpdatePayload{
+			PaneID: id,
+			ANSI:   out.data,
+			Reset:  out.reset,
+			Cols:   out.cols,
+			Rows:   out.rows,
 		})
-	}
-}
-
-func (ps *paneStreamer) forwardLoop(paneID string, ch <-chan []byte, stop <-chan struct{}) {
-	for {
-		select {
-		case <-stop:
-			return
-		case chunk, ok := <-ch:
-			if !ok {
-				return
-			}
-			select {
-			case ps.updateCh <- paneUpdate{paneID: paneID, data: chunk}:
-			case <-stop:
-				return
-			}
+		if err := ps.writer.Write(protocol.Envelope{
+			Type:    protocol.MsgFrameUpdate,
+			PaneID:  id,
+			Payload: payload,
+		}); err != nil {
+			return false
 		}
 	}
-}
-
-func (ps *paneStreamer) unsubscribe(paneID string) {
-	sub, ok := ps.subscribed[paneID]
-	if !ok {
-		return
-	}
-	delete(ps.subscribed, paneID)
-	if p := ps.session.GetPane(paneID); p != nil {
-		p.RemoveListener(sub.ch)
-	}
-	close(sub.stop)
+	return true
 }
 
 func (ps *paneStreamer) cleanup() {
-	for pid, sub := range ps.subscribed {
-		if p := ps.session.GetPane(pid); p != nil {
-			p.RemoveListener(sub.ch)
-		}
-		close(sub.stop)
+	for _, w := range ps.panes {
+		w.pane.Unwatch(ps.wake)
 	}
-}
-
-func (d *Daemon) streamPaneOutput(writer *protocol.EnvelopeWriter, s *Session) {
-	newPaneStreamer(writer, s).run()
 }

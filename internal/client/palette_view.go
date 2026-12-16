@@ -3,6 +3,8 @@ package client
 import (
 	"fmt"
 	"strings"
+
+	"github.com/SujanPoudel1080/dajimux/internal/vt"
 )
 
 // Default palette colours, used when the theme leaves them unset.
@@ -116,7 +118,7 @@ func (p *PaletteOverlay) Render(pal *Palette, cols, rows int) string {
 	if len(items) > 0 {
 		countBadge = fmt.Sprintf(" [%d/%d] ", pal.SelectedIndex+1, len(items))
 	}
-	dashes := boxWidth - 2 - len(title) - len(countBadge)
+	dashes := boxWidth - 3 - len(title) - len(countBadge)
 	if dashes < 0 {
 		dashes = 0
 	}
@@ -137,7 +139,7 @@ func (p *PaletteOverlay) Render(pal *Palette, cols, rows int) string {
 	if pal.ScrollOffset > 0 {
 		scrollUpInd = " ▲ more above ─"
 	}
-	sepDashes := boxWidth - 2 - len(scrollUpInd)
+	sepDashes := boxWidth - 2 - vt.StringWidth(scrollUpInd)
 	if sepDashes < 0 {
 		sepDashes = 0
 	}
@@ -184,7 +186,8 @@ func (p *PaletteOverlay) Render(pal *Palette, cols, rows int) string {
 		scrollDownInd = "▼ "
 	}
 	hint := fmt.Sprintf(" %s[Esc] Close │ [Enter] Run │ [↑/↓] Select ", scrollDownInd)
-	hintDashes := boxWidth - 2 - len(hint)
+	hint = vt.Truncate(hint, boxWidth-3)
+	hintDashes := boxWidth - 3 - vt.StringWidth(hint)
 	if hintDashes < 0 {
 		hintDashes = 0
 	}

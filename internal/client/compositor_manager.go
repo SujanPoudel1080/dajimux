@@ -1,79 +1,169 @@
 package client
 
 import (
-	"sync"
+	"bytes"
+	"fmt"
 
 	"github.com/SujanPoudel1080/dajimux/internal/protocol"
+	"github.com/SujanPoudel1080/dajimux/internal/vt"
 )
 
-// CompositorManager owns per-pane ANSICompositor instances and translates layout
-// geometry into viewport offsets for incoming PTY frames.
+// maxHiddenViews limits how many off-screen panes are remembered.
+const maxHiddenViews = 32
+
+// CompositorManager keeps a screen model for every pane and draws the visible
+// ones into their place in the layout. It is not safe for concurrent use:
+// callers must also serialise writing its output, or updates would reach the
+// terminal out of order.
 type CompositorManager struct {
-	mu    sync.Mutex
-	panes map[string]*ANSICompositor
+	views   map[string]*paneView
+	visible map[string]bool
+	outer   vt.Modes // modes currently set on the physical terminal
 }
 
 // NewCompositorManager creates an initialized CompositorManager.
 func NewCompositorManager() *CompositorManager {
 	return &CompositorManager{
-		panes: make(map[string]*ANSICompositor),
+		views:   make(map[string]*paneView),
+		visible: make(map[string]bool),
 	}
 }
 
-// Rewrite translates raw PTY bytes from paneID so cursor positioning and erasures
-// remain bounded inside the pane's current screen viewport.
-func (m *CompositorManager) Rewrite(state protocol.LayoutStatePayload, cols, rows int, paneID string, ansi []byte) []byte {
-	target := locateTargetPane(state, paneID)
-
-	// In monocle mode, suppress frames emitted by hidden background panes
-	if state.IsMonocle && target != nil && !target.IsActive {
-		return nil
+// Invalidate makes the next Paint redraw everything, for use after something
+// else has been drawn over the panes.
+func (m *CompositorManager) Invalidate() {
+	for _, v := range m.views {
+		v.invalidate()
 	}
-
-	offX, offY, w, h := paneViewportBounds(state, target, cols, rows)
-	targetKey := "default"
-	if target != nil {
-		targetKey = target.ID
-	}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	comp, ok := m.panes[targetKey]
-	if !ok || comp == nil {
-		comp = NewANSICompositor(offX, offY, w, h)
-		m.panes[targetKey] = comp
-	} else {
-		comp.UpdateBounds(offX, offY, w, h)
-	}
-
-	return comp.Rewrite(ansi)
 }
 
-// Snapshot returns a shallow copy of the pane compositor map for thread-safe reading.
-func (m *CompositorManager) Snapshot() map[string]*ANSICompositor {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+// Feed applies pane output and returns what to write to the terminal. While an
+// overlay covers the panes, output is recorded but not drawn.
+func (m *CompositorManager) Feed(state protocol.LayoutStatePayload, cols, rows int, frame protocol.FrameUpdatePayload, overlay bool) []byte {
+	m.layout(state, cols, rows)
 
-	snap := make(map[string]*ANSICompositor, len(m.panes))
-	for k, v := range m.panes {
-		snap[k] = v
+	// Output can arrive before the layout that places its pane. It is kept in
+	// the model and drawn once the layout is known.
+	view := m.views[frame.PaneID]
+	if view == nil {
+		view = newPaneView(cols, rows-2)
+		m.views[frame.PaneID] = view
 	}
-	return snap
-}
+	if frame.Cols > 0 && frame.Rows > 0 {
+		view.screen.Resize(frame.Cols, frame.Rows)
+	}
 
-func locateTargetPane(state protocol.LayoutStatePayload, paneID string) *protocol.PaneInfo {
-	for i := range state.Panes {
-		if state.Panes[i].ID == paneID {
-			return &state.Panes[i]
+	var b bytes.Buffer
+	draw := m.visible[frame.PaneID] && !overlay
+	if !frame.Reset {
+		view.screen.Pass = func(seq []byte) {
+			if !bytes.HasPrefix(seq, []byte("\033_")) {
+				b.Write(seq)
+				return
+			}
+			// Graphics appear at the cursor, so it has to be in place first.
+			if draw {
+				view.draw(&b)
+				b.WriteString(view.at(view.screen.Cursor()))
+				b.Write(seq)
+			}
 		}
 	}
-	for i := range state.Panes {
-		if state.Panes[i].IsActive {
-			return &state.Panes[i]
+	_, _ = view.screen.Write(frame.ANSI)
+	view.screen.Pass = nil
+
+	if draw {
+		view.draw(&b)
+		m.syncTerminal(&b, state)
+	}
+	return b.Bytes()
+}
+
+// Paint returns the output that brings every visible pane up to date and puts
+// the cursor in the active one.
+func (m *CompositorManager) Paint(state protocol.LayoutStatePayload, cols, rows int) []byte {
+	m.layout(state, cols, rows)
+	var b bytes.Buffer
+	for _, p := range state.Panes {
+		if m.visible[p.ID] {
+			m.views[p.ID].draw(&b)
 		}
 	}
-	return nil
+	m.syncTerminal(&b, state)
+	return b.Bytes()
+}
+
+// HideCursor returns the output that hides the cursor while an overlay is open.
+func (m *CompositorManager) HideCursor() []byte {
+	m.outer.CursorHidden = true
+	return []byte("\033[?25l")
+}
+
+// layout places each visible pane. Panes that moved or were not visible before
+// are marked for a full redraw.
+func (m *CompositorManager) layout(state protocol.LayoutStatePayload, cols, rows int) {
+	visible := make(map[string]bool, len(state.Panes))
+	for i := range state.Panes {
+		p := &state.Panes[i]
+		if state.IsMonocle && !p.IsActive {
+			continue
+		}
+		visible[p.ID] = true
+		offX, offY, w, h := paneViewportBounds(state, p, cols, rows)
+		v := m.views[p.ID]
+		if v == nil {
+			v = newPaneView(w, h)
+			m.views[p.ID] = v
+		}
+		v.place(offX, offY, w, h)
+		if !m.visible[p.ID] {
+			v.invalidate()
+		}
+	}
+	m.visible = visible
+
+	if len(m.views) > len(visible)+maxHiddenViews {
+		for id := range m.views {
+			if !visible[id] {
+				delete(m.views, id)
+			}
+		}
+	}
+}
+
+// syncTerminal gives the physical terminal the active pane's cursor and input
+// modes, whichever pane was drawn last.
+func (m *CompositorManager) syncTerminal(b *bytes.Buffer, state protocol.LayoutStatePayload) {
+	var active *paneView
+	for _, p := range state.Panes {
+		if p.IsActive && m.visible[p.ID] {
+			active = m.views[p.ID]
+		}
+	}
+	if active == nil {
+		return
+	}
+
+	want := active.screen.Modes()
+	set := func(old, new bool, on, off string) {
+		if old == new {
+			return
+		}
+		if new {
+			b.WriteString(on)
+		} else {
+			b.WriteString(off)
+		}
+	}
+	set(m.outer.AppCursor, want.AppCursor, "\033[?1h", "\033[?1l")
+	set(m.outer.AppKeypad, want.AppKeypad, "\033=", "\033>")
+	set(m.outer.BracketedPaste, want.BracketedPaste, "\033[?2004h", "\033[?2004l")
+	if m.outer.CursorShape != want.CursorShape {
+		fmt.Fprintf(b, "\033[%d q", want.CursorShape)
+	}
+	b.WriteString(active.at(active.screen.Cursor()))
+	set(m.outer.CursorHidden, want.CursorHidden, "\033[?25l", "\033[?25h")
+	m.outer = want
 }
 
 func paneViewportBounds(state protocol.LayoutStatePayload, target *protocol.PaneInfo, cols, rows int) (offX, offY, w, h int) {

@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,7 +26,10 @@ type DragPoint struct {
 
 // Client manages the terminal UI, raw input mode, and IPC connection to the daemon.
 type Client struct {
-	mu                sync.Mutex
+	mu sync.Mutex
+	// renderMu is held while composing and writing terminal output, so updates
+	// from different goroutines appear whole and in order. Lock it before mu.
+	renderMu          sync.Mutex
 	SocketPath        string
 	SessionName       string
 	Config            *config.Config
@@ -38,6 +42,7 @@ type Client struct {
 	paletteView       *PaletteOverlay
 	helpModal         *HelpModal
 	scrollback        *ScrollbackViewer
+	scrollbackWanted  bool
 	chrome            *ChromeRenderer
 	lastState         protocol.LayoutStatePayload
 	cols              int
@@ -86,7 +91,6 @@ func NewClientWithConfig(socketPath, sessionName string, cfg *config.Config) *Cl
 		inputHandler:      handler,
 		mouseHandler:      NewMouseHandler(),
 		dispatcher:        NewActionDispatcher(),
-		palette:           NewPalette(),
 		paletteView:       paletteView,
 		helpModal:         NewHelpModal(),
 		scrollback:        NewScrollbackViewer(),
@@ -183,12 +187,15 @@ func (c *Client) watchSignals(conn net.Conn) {
 	go func() {
 		for range sigCh {
 			nc, nr := c.term.Size()
+			c.renderMu.Lock()
 			c.mu.Lock()
 			c.cols = nc
 			c.rows = nr
 			c.mu.Unlock()
 
 			c.term.ClearScreen()
+			c.compositorMgr.Invalidate()
+			c.renderMu.Unlock()
 
 			rp, _ := json.Marshal(protocol.ResizePayload{Cols: nc, Rows: nr})
 			_ = protocol.WriteEnvelope(conn, protocol.Envelope{
@@ -205,6 +212,7 @@ func (c *Client) readDaemonLoop() {
 		env, err := reader.Read()
 		if err != nil {
 			if c.isClientRunning() {
+				c.renderMu.Lock() // held until exit: nothing may draw after Restore
 				c.term.Restore()
 				c.mu.Lock()
 				msg := c.disconnectMsg
@@ -230,14 +238,10 @@ func (c *Client) readDaemonLoop() {
 		case protocol.MsgFrameUpdate:
 			var frame protocol.FrameUpdatePayload
 			if err := json.Unmarshal(env.Payload, &frame); err == nil {
-				paneID := env.PaneID
-				if paneID == "" {
-					paneID = frame.PaneID
+				if env.PaneID != "" {
+					frame.PaneID = env.PaneID
 				}
-				rewritten := c.rewriteFrameForPane(paneID, frame.ANSI)
-				if len(rewritten) > 0 {
-					os.Stdout.Write(rewritten)
-				}
+				c.renderFrame(frame)
 			}
 		case protocol.MsgLayoutState:
 			var state protocol.LayoutStatePayload
@@ -252,7 +256,9 @@ func (c *Client) readDaemonLoop() {
 			var res protocol.PaneCaptureResponse
 			if err := json.Unmarshal(env.Payload, &res); err == nil {
 				c.mu.Lock()
-				c.scrollback.SetLines(res.Lines)
+				if c.scrollbackWanted {
+					c.scrollback.SetLines(res.Lines)
+				}
 				c.mu.Unlock()
 				c.renderScrollback()
 			}
@@ -262,28 +268,28 @@ func (c *Client) readDaemonLoop() {
 	}
 }
 
-// rewriteFrameForPane rewrites PTY output through the ANSI compositor so cursor
-// moves and text from the pane shell land strictly within that pane's viewport.
-func (c *Client) rewriteFrameForPane(paneID string, ansi []byte) []byte {
+// renderFrame applies output from a pane and draws the result.
+func (c *Client) renderFrame(frame protocol.FrameUpdatePayload) {
+	c.renderMu.Lock()
+	defer c.renderMu.Unlock()
+
 	c.mu.Lock()
-	state := c.lastState
-	cols := c.cols
-	rows := c.rows
-	mgr := c.compositorMgr
+	state, cols, rows, overlay := c.lastState, c.cols, c.rows, c.overlayOpen()
 	c.mu.Unlock()
 
-	if mgr == nil {
-		return ansi
+	if out := c.compositorMgr.Feed(state, cols, rows, frame, overlay); len(out) > 0 {
+		os.Stdout.Write(out)
 	}
-	return mgr.Rewrite(state, cols, rows, paneID, ansi)
 }
 
-func (c *Client) rewriteFrame(ansi []byte) []byte {
-	return c.rewriteFrameForPane("", ansi)
+// overlayOpen reports whether something is drawn over the panes. c.mu must be held.
+func (c *Client) overlayOpen() bool {
+	return c.palette != nil || c.helpModal.IsVisible() || c.scrollback.Active()
 }
 
 func (c *Client) readStdinLoop() error {
-	buf := make([]byte, 128)
+	buf := make([]byte, 4096)
+	var pending []byte
 	for {
 		n, err := os.Stdin.Read(buf)
 		if err != nil {
@@ -293,53 +299,77 @@ func (c *Client) readStdinLoop() error {
 			return err
 		}
 
-		// Intercept SGR mouse events: \033[<
-		if n >= 6 && buf[0] == 0x1b && buf[1] == '[' && buf[2] == '<' {
-			if evt, ok := ParseSGREvent(buf[:n]); ok {
-				c.handleMouseEvent(evt)
-				continue
+		pending = append(pending, buf[:n]...)
+		for len(pending) > 0 {
+			c.mu.Lock()
+			insert := c.inputHandler.CurrentMode == protocol.ModeInsert
+			c.mu.Unlock()
+			// Two spaces can arrive together but still count as a double tap.
+			bulk := insert && string(pending) != "  "
+
+			token, rest := nextInput(pending, bulk)
+			if len(token) == 0 {
+				break
+			}
+			pending = rest
+			if !insert {
+				token = normalizeArrow(token)
+			}
+			if err := c.handleInput(token); errors.Is(err, ErrClientExit) {
+				return nil
 			}
 		}
-
-		// Dismiss help modal on any keypress
-		c.mu.Lock()
-		helpOpen := c.helpModal.IsVisible()
-		c.mu.Unlock()
-		if helpOpen {
-			c.closeHelpModal()
-			continue
-		}
-
-		res := c.inputHandler.HandleKey(buf[:n])
-
-		activePaneID := c.GetActivePaneID()
-
-		// Send undo bytes if required (e.g. backspace after double-tap space)
-		if len(res.UndoBytes) > 0 {
-			c.SendInput(activePaneID, res.UndoBytes)
-		}
-
-		// Forward raw bytes if present on non-passthrough action (e.g. double-tap leader in prefix mode)
-		if len(res.RawForward) > 0 && res.Action != ActionPassThrough {
-			c.SendInput(activePaneID, res.RawForward)
-		}
-
-		// Notify daemon of mode return (e.g. returning to INSERT after a prefix action)
-		if res.TargetMode != "" && res.Action != ActionModeChange {
-			c.sendAction(protocol.ActionModeChange, map[string]string{
-				"target": string(res.TargetMode),
-			})
-		}
-
-		if err := c.dispatcher.DispatchInput(c, res); errors.Is(err, ErrClientExit) {
-			return nil
-		}
 	}
+}
+
+// handleInput processes one mouse report, key press or run of typed text.
+func (c *Client) handleInput(data []byte) error {
+	if bytes.HasPrefix(data, mousePrefix) {
+		if evt, ok := ParseSGREvent(data); ok {
+			c.handleMouseEvent(evt)
+		}
+		return nil
+	}
+
+	// Dismiss help modal on any keypress
+	c.mu.Lock()
+	helpOpen := c.helpModal.IsVisible()
+	c.mu.Unlock()
+	if helpOpen {
+		c.closeHelpModal()
+		return nil
+	}
+
+	c.mu.Lock()
+	res := c.inputHandler.HandleKey(data)
+	c.mu.Unlock()
+
+	activePaneID := c.GetActivePaneID()
+
+	// Send undo bytes if required (e.g. backspace after double-tap space)
+	if len(res.UndoBytes) > 0 {
+		c.SendInput(activePaneID, res.UndoBytes)
+	}
+
+	// Forward raw bytes if present on non-passthrough action (e.g. double-tap leader in prefix mode)
+	if len(res.RawForward) > 0 && res.Action == ActionModeChange {
+		c.SendInput(activePaneID, res.RawForward)
+	}
+
+	// Notify daemon of mode return (e.g. returning to INSERT after a prefix action)
+	if res.TargetMode != "" && res.Action != ActionModeChange {
+		c.sendAction(protocol.ActionModeChange, map[string]string{
+			"target": string(res.TargetMode),
+		})
+	}
+
+	return c.dispatcher.DispatchInput(c, res)
 }
 
 func (c *Client) exitWithEnvelope(env protocol.Envelope, notice string) {
 	_ = protocol.WriteEnvelope(c.conn, env)
 	c.setRunning(false)
+	c.renderMu.Lock() // held until exit: nothing may draw after Restore
 	c.term.Restore()
 	fmt.Printf("\n[dajimux: %s]\n", notice)
 	os.Exit(0)
@@ -364,6 +394,14 @@ func (c *Client) stopServer() {
 }
 
 func (c *Client) enterScrollback() {
+	c.mu.Lock()
+	opening := c.scrollbackWanted
+	c.scrollbackWanted = true
+	c.mu.Unlock()
+	if opening {
+		return // a wheel spin sends many events before the first one is answered
+	}
+
 	c.sendAction(protocol.ActionModeChange, map[string]string{"target": string(protocol.ModeScrollback)})
 	c.mu.Lock()
 	activeID := c.lastState.ActivePaneID
@@ -382,11 +420,10 @@ func (c *Client) enterScrollback() {
 func (c *Client) exitScrollback() {
 	c.mu.Lock()
 	c.scrollback.Clear()
-	state := c.lastState
+	c.scrollbackWanted = false
 	c.mu.Unlock()
 	c.sendAction(protocol.ActionModeChange, map[string]string{"target": string(protocol.ModeNormal)})
-	c.renderChrome(state)
-	c.SendAction(protocol.ActionRedraw, nil)
+	c.redraw()
 }
 
 // findWorkspaceFromHeaderClick calculates which workspace tab was clicked in row 1.
@@ -583,31 +620,60 @@ func (c *Client) FindWorkspaceFromHeaderClick(clickX int) int {
 	return c.findWorkspaceFromHeaderClick(clickX)
 }
 
-// renderChrome delegates drawing of the top tab bar, pane borders, and bottom agent status bar to ChromeRenderer.
+// renderChrome draws the tab bar, borders and status bar, then whatever belongs
+// between them: the panes, or the overlay covering them.
 func (c *Client) renderChrome(state protocol.LayoutStatePayload) {
+	c.renderMu.Lock()
+	defer c.renderMu.Unlock()
+	c.renderChromeLocked(state)
+}
+
+// redraw repaints everything after an overlay closes.
+func (c *Client) redraw() {
+	c.renderMu.Lock()
+	defer c.renderMu.Unlock()
+	c.compositorMgr.Invalidate()
+	c.renderChromeLocked(c.GetLastState())
+}
+
+func (c *Client) renderChromeLocked(state protocol.LayoutStatePayload) {
 	c.mu.Lock()
-	cols := c.cols
-	rows := c.rows
+	defer c.mu.Unlock()
+
 	inPrefix := c.inputHandler != nil && c.inputHandler.InPrefix()
-	leaderHint := c.getLeaderHint()
-	mgr := c.compositorMgr
-	c.mu.Unlock()
-
-	var compositors map[string]*ANSICompositor
-	if mgr != nil {
-		compositors = mgr.Snapshot()
+	out, sizeChanged := c.chrome.Render(state, c.cols, c.rows, inPrefix, c.getLeaderHint())
+	if sizeChanged {
+		c.compositorMgr.Invalidate() // the chrome cleared the screen
 	}
-
-	out, sizeChanged := c.chrome.Render(state, cols, rows, inPrefix, leaderHint, compositors)
+	if c.overlayOpen() {
+		out += c.renderOverlay()
+	} else {
+		out += string(c.compositorMgr.Paint(state, c.cols, c.rows))
+	}
 	os.Stdout.WriteString(out)
+}
 
-	// If command palette is open and screen size changed, re-render it at new centered coordinates
-	c.mu.Lock()
-	hasPalette := c.palette != nil
-	c.mu.Unlock()
-	if hasPalette && sizeChanged {
-		c.renderPalette()
+// renderOverlay returns the open overlay's output. c.mu must be held.
+func (c *Client) renderOverlay() string {
+	out := string(c.compositorMgr.HideCursor())
+	switch {
+	case c.scrollback.Active():
+		return out + c.scrollback.Render(c.cols, c.rows)
+	case c.helpModal.IsVisible():
+		return out + c.helpModal.Render(c.cols, c.rows)
+	case c.palette != nil:
+		return out + c.paletteView.Render(c.palette, c.cols, c.rows)
 	}
+	return ""
+}
+
+// drawOverlay draws the open overlay, if any.
+func (c *Client) drawOverlay() {
+	c.renderMu.Lock()
+	defer c.renderMu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	os.Stdout.WriteString(c.renderOverlay())
 }
 
 func (c *Client) getLeaderHint() string {
@@ -626,12 +692,12 @@ func (c *Client) getLeaderHint() string {
 	}
 }
 
-
-
 // renderTopStats writes an in-place telemetry update on Row 1 without disturbing cursor position or pane buffers.
 func (c *Client) renderTopStats() {
+	c.renderMu.Lock()
+	defer c.renderMu.Unlock()
 	c.mu.Lock()
-	if !c.isRunning || c.helpModal.IsVisible() || c.palette != nil || c.scrollback.Active() {
+	if !c.isRunning || c.overlayOpen() {
 		c.mu.Unlock()
 		return
 	}
@@ -648,11 +714,11 @@ func (c *Client) renderTopStats() {
 // renderScrollback renders the scrollback buffer lines and navigation footer.
 func (c *Client) renderScrollback() {
 	c.mu.Lock()
-	cols := c.cols
-	rows := c.rows
+	active := c.scrollback.Active()
 	c.mu.Unlock()
-
-	os.Stdout.WriteString(c.scrollback.Render(cols, rows))
+	if active {
+		c.drawOverlay()
+	}
 }
 
 // yankScrollback copies visible scrollback lines to the clipboard using OSC 52 and system utilities.
@@ -680,20 +746,9 @@ func (c *Client) yankScrollback() {
 	}()
 }
 
-
-
 // renderPalette draws an interactive floating overlay box centered on the terminal screen.
 func (c *Client) renderPalette() {
-	c.mu.Lock()
-	pal := c.palette
-	cols := c.cols
-	rows := c.rows
-	c.mu.Unlock()
-
-	if pal == nil {
-		return
-	}
-	os.Stdout.WriteString(c.paletteView.Render(pal, cols, rows))
+	c.drawOverlay()
 }
 
 // closePalette clears the palette frame, restores Normal mode, and requests daemon redraw.
@@ -703,16 +758,11 @@ func (c *Client) closePalette() {
 	if c.inputHandler != nil {
 		c.inputHandler.CurrentMode = protocol.ModeNormal
 	}
-	state := c.lastState
 	c.mu.Unlock()
-
-	if eraseSeq, ok := c.paletteView.Clear(); ok {
-		os.Stdout.WriteString(eraseSeq)
-	}
+	c.paletteView.Reset()
 
 	c.sendAction(protocol.ActionModeChange, map[string]string{"target": string(protocol.ModeNormal)})
-	c.renderChrome(state)
-	c.SendAction(protocol.ActionRedraw, nil)
+	c.redraw()
 }
 
 func (c *Client) toggleHelpModal() {
@@ -730,20 +780,10 @@ func (c *Client) toggleHelpModal() {
 func (c *Client) closeHelpModal() {
 	c.mu.Lock()
 	c.helpModal.Hide()
-	state := c.lastState
 	c.mu.Unlock()
-
-	c.term.ClearScreen()
-	c.renderChrome(state)
-	c.SendAction(protocol.ActionRedraw, nil)
+	c.redraw()
 }
 
 func (c *Client) renderHelpModal() {
-	c.mu.Lock()
-	cols := c.cols
-	rows := c.rows
-	out := c.helpModal.Render(cols, rows)
-	c.mu.Unlock()
-
-	os.Stdout.WriteString(out)
+	c.drawOverlay()
 }

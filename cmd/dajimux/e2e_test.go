@@ -1,0 +1,214 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/SujanPoudel1080/dajimux/internal/vt"
+	"github.com/creack/pty"
+)
+
+// terminal runs the real dajimux binary and shows what a user would see.
+type terminal struct {
+	t    *testing.T
+	ptmx *os.File
+	mu   sync.Mutex
+	scr  *vt.Screen
+}
+
+func startTerminal(t *testing.T, cols, rows int) *terminal {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("end-to-end test")
+	}
+	// Unix socket paths are limited to about 100 bytes, too short for t.TempDir.
+	dir, err := os.MkdirTemp("/tmp", "djx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	bin := filepath.Join(dir, "dajimux")
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	for _, rc := range []string{".bash_profile", ".profile"} {
+		if err := os.WriteFile(filepath.Join(dir, rc), []byte("PS1='$ '\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(dir, "run"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	env := append(os.Environ(),
+		"HOME="+dir, "XDG_RUNTIME_DIR="+dir+"/run", "XDG_DATA_HOME="+dir+"/data", "XDG_CONFIG_HOME="+dir+"/config",
+		"SHELL=/bin/bash", "BASH_SILENCE_DEPRECATION_WARNING=1", "TERM=xterm-256color", "LC_ALL=", "LANG=C.UTF-8")
+	cmd := exec.Command(bin)
+	cmd.Env, cmd.Dir = env, dir
+	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		stop := exec.Command(bin, "kill-server")
+		stop.Env = env
+		_ = stop.Run()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		ptmx.Close()
+	})
+
+	term := &terminal{t: t, ptmx: ptmx, scr: vt.New(cols, rows)}
+	go func() {
+		buf := make([]byte, 32*1024)
+		for {
+			n, err := ptmx.Read(buf)
+			term.mu.Lock()
+			_, _ = term.scr.Write(buf[:n])
+			term.mu.Unlock()
+			if err != nil {
+				return
+			}
+		}
+	}()
+	return term
+}
+
+func (tt *terminal) send(s string) {
+	tt.t.Helper()
+	if _, err := tt.ptmx.Write([]byte(s)); err != nil {
+		tt.t.Fatal(err)
+	}
+}
+
+func (tt *terminal) rows() []string {
+	tt.mu.Lock()
+	defer tt.mu.Unlock()
+	_, h := tt.scr.Size()
+	out := make([]string, h)
+	for y := range out {
+		out[y] = tt.scr.Text(y)
+	}
+	return out
+}
+
+func (tt *terminal) waitFor(what string, ok func(rows []string) bool) {
+	tt.t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for !ok(tt.rows()) {
+		if time.Now().After(deadline) {
+			tt.t.Fatalf("timed out waiting for %s; screen:\n%s", what, strings.Join(tt.rows(), "\n"))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func (tt *terminal) waitForText(text string) {
+	tt.t.Helper()
+	tt.waitFor(fmt.Sprintf("%q", text), func(rows []string) bool {
+		return strings.Contains(strings.Join(rows, "\n"), text)
+	})
+}
+
+func has(name string) bool {
+	_, err := exec.LookPath(name)
+	return err == nil
+}
+
+func TestEndToEnd(t *testing.T) {
+	tt := startTerminal(t, 80, 24)
+	tt.waitFor("prompt", func(r []string) bool { return r[1] == "$" })
+	if strings.Contains(strings.Join(tt.rows(), "\n"), "Command Palette") {
+		t.Error("command palette opened by itself")
+	}
+
+	// Output longer than the screen scrolls.
+	tt.send("seq 1 60\r")
+	tt.waitFor("seq to scroll", func(r []string) bool {
+		return r[2] == "40" && r[21] == "59" && r[22] == "60" || r[21] == "60" && r[22] == "$"
+	})
+	if r := tt.rows(); !strings.Contains(r[0], "dajimux:main") || !strings.Contains(r[23], "INSERT") {
+		t.Errorf("bars were overwritten:\n%s", strings.Join(r, "\n"))
+	}
+
+	// Heavy output loses nothing that should be on screen at the end.
+	tt.send("clear; seq 1 200000; echo E''ND\r")
+	tt.waitFor("heavy output", func(r []string) bool { return r[20] == "200000" && r[21] == "END" && r[22] == "$" })
+
+	// A split shows two working shells with intact borders.
+	tt.send("clear\r")
+	tt.waitFor("clear", func(r []string) bool { return r[1] == "$" && r[2] == "" })
+	tt.send("  ")
+	tt.waitForText("[NORMAL]")
+	tt.send("vi")
+	tt.waitFor("two prompts", func(r []string) bool {
+		return strings.Contains(r[23], "[INSERT]") && strings.Count(r[2], "│$") == 2
+	})
+	tt.send("seq 1 50\r")
+	tt.waitFor("right pane to scroll", func(r []string) bool {
+		return strings.Contains(r[20], "│ │50 ") && strings.Contains(r[21], "│ │$")
+	})
+	for y, row := range tt.rows()[2:22] {
+		if strings.Count(row, "│") != 4 {
+			t.Errorf("row %d: broken borders: %q", y+3, row)
+		}
+	}
+}
+
+// Full-screen programs use scroll regions, insert/delete line and the
+// alternate screen, and the sequences differ between Linux and macOS.
+func TestEndToEndFullScreenPrograms(t *testing.T) {
+	tt := startTerminal(t, 80, 24)
+	tt.waitFor("prompt", func(r []string) bool { return r[1] == "$" })
+	tt.send("seq 1 100 > nums; echo before\r")
+	tt.waitFor("file", func(r []string) bool { return r[2] == "before" })
+
+	if has("less") {
+		tt.send("less nums\r")
+		tt.waitFor("less", func(r []string) bool { return r[1] == "1" && r[21] == "21" })
+		tt.send("jjj")
+		tt.waitFor("less to scroll down", func(r []string) bool { return r[1] == "4" && r[21] == "24" })
+		tt.send("k")
+		tt.waitFor("less to scroll up", func(r []string) bool { return r[1] == "3" && r[21] == "23" })
+		tt.send("q")
+		tt.waitFor("shell to return", func(r []string) bool { return r[2] == "before" && r[4] == "$" })
+	}
+	if has("vim") {
+		tt.send("clear; vim -u NONE nums\r")
+		tt.waitFor("vim", func(r []string) bool { return r[1] == "1" && r[21] == "21" })
+		tt.send("dd")
+		tt.waitFor("vim to delete a line", func(r []string) bool { return r[1] == "2" && r[21] == "22" })
+		tt.send("3\x05")
+		tt.waitFor("vim to scroll", func(r []string) bool { return r[1] == "5" && r[21] == "25" })
+		tt.send("5Goabc\x1b")
+		tt.waitFor("vim to insert a line", func(r []string) bool { return r[1] == "5" && r[2] == "6" && r[3] == "abc" && r[4] == "7" })
+		tt.send(":q!\r")
+		tt.waitFor("shell to return", func(r []string) bool { return r[1] == "$" && r[2] == "" })
+	}
+}
+
+func TestEndToEndCommandPalette(t *testing.T) {
+	tt := startTerminal(t, 80, 24)
+	tt.waitFor("prompt", func(r []string) bool { return r[1] == "$" })
+	tt.send("echo hello\r")
+	tt.waitFor("echo", func(r []string) bool { return r[2] == "hello" && r[3] == "$" })
+	tt.send("  ")
+	tt.waitForText("[NORMAL]")
+	tt.send(":")
+	tt.waitForText("Command Palette")
+	tt.send("zoom")
+	tt.waitForText("> zoom_")
+	tt.send("\x1b")
+	tt.waitFor("palette to close", func(r []string) bool {
+		return !strings.Contains(strings.Join(r, "\n"), "Palette") && r[1] == "$ echo hello" && r[2] == "hello"
+	})
+	if r := tt.rows(); r[3] != "$" {
+		t.Errorf("palette input reached the shell: %q", r[3])
+	}
+}
