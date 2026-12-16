@@ -54,11 +54,15 @@ sudo dpkg -i dajimux_*_linux_amd64.deb
 sudo rpm -i dajimux_*_linux_amd64.rpm
 ```
 
-### Arch Linux (AUR)
+### Arch Linux
+
+Build and install with `makepkg` from the PKGBUILDs in this repository:
 
 ```bash
-# Using yay or paru
-yay -S dajimux
+git clone https://github.com/SujanPoudel1080/dajimux.git
+cd dajimux/packaging/aur/dajimux-bin   # prebuilt release binary
+# or: cd dajimux/packaging/aur/dajimux # build from source (needs go)
+makepkg -si
 ```
 
 ### Go Install

@@ -55,3 +55,39 @@ jobs:
 
       - name: Build linux/arm64
         run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /dev/null ./cmd/dajimux
+
+  aur:
+    name: AUR package (${{ matrix.pkg }})
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    strategy:
+      fail-fast: false
+      matrix:
+        pkg: [dajimux, dajimux-bin]
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: pacman -Syu --noconfirm --needed go
+
+      - name: Check .SRCINFO, build and install with makepkg
+        run: |
+          useradd -m builder
+          cp -r "packaging/aur/${{ matrix.pkg }}" /home/builder/pkg
+          chown -R builder /home/builder/pkg
+          cd /home/builder/pkg
+          sudo -u builder makepkg --printsrcinfo | diff -u .SRCINFO -
+          sudo -u builder makepkg --cleanbuild --noconfirm
+          pacman -U --noconfirm ./*.pkg.tar.zst
+          dajimux version
+          # The Arch image skips extracting man pages (NoExtract), so check the
+          # package's file list rather than the filesystem.
+          files="$(pacman -Qlq "${{ matrix.pkg }}")"
+          for f in /usr/bin/dajimux \
+                   /usr/share/man/man1/dajimux.1.gz \
+                   /usr/share/bash-completion/completions/dajimux \
+                   /usr/share/zsh/site-functions/_dajimux \
+                   /usr/share/fish/vendor_completions.d/dajimux.fish; do
+            grep -qx "$f" <<<"$files" || { echo "missing from package: $f"; exit 1; }
+          done
