@@ -116,8 +116,16 @@ func (tt *terminal) waitForText(text string) {
 	})
 }
 
-func has(name string) bool {
-	_, err := exec.LookPath(name)
+// has reports whether a program is installed. In CI a missing one is an error,
+// so the checks that need it cannot be skipped unnoticed.
+func has(t *testing.T, name string) bool {
+	t.Helper()
+	path, err := exec.LookPath(name)
+	if err == nil {
+		t.Logf("testing with %s", path)
+	} else if os.Getenv("CI") != "" {
+		t.Errorf("%s is not installed", name)
+	}
 	return err == nil
 }
 
@@ -169,7 +177,7 @@ func TestEndToEndFullScreenPrograms(t *testing.T) {
 	tt.send("seq 1 100 > nums; echo before\r")
 	tt.waitFor("file", func(r []string) bool { return r[2] == "before" })
 
-	if has("less") {
+	if has(t, "less") {
 		tt.send("less nums\r")
 		tt.waitFor("less", func(r []string) bool { return r[1] == "1" && r[21] == "21" })
 		tt.send("jjj")
@@ -179,7 +187,7 @@ func TestEndToEndFullScreenPrograms(t *testing.T) {
 		tt.send("q")
 		tt.waitFor("shell to return", func(r []string) bool { return r[2] == "before" && r[4] == "$" })
 	}
-	if has("vim") {
+	if has(t, "vim") {
 		tt.send("clear; vim -u NONE nums\r")
 		tt.waitFor("vim", func(r []string) bool { return r[1] == "1" && r[21] == "21" })
 		tt.send("dd")
