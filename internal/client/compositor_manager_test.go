@@ -95,8 +95,11 @@ func TestCompositorCursorFollowsActivePane(t *testing.T) {
 	if x, y := d.Cursor(); x != 5 || y != 2 {
 		t.Errorf("cursor at %d,%d, want 5,2", x, y)
 	}
-	if got, want := d.Modes(), (vt.Modes{BracketedPaste: true}); got != want {
+	if got, want := d.Modes(), (vt.Modes{}); got != want {
 		t.Errorf("modes = %+v, want %+v", got, want)
+	}
+	if !d.mgr.WantsPasteMarkers("p1") || d.mgr.WantsPasteMarkers("p2") {
+		t.Error("paste markers must follow each pane's own setting")
 	}
 
 	d.state.Panes[0].IsActive, d.state.Panes[1].IsActive = false, true

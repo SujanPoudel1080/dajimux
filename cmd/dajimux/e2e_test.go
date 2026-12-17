@@ -278,3 +278,46 @@ func TestEndToEndResizeAndReattach(t *testing.T) {
 	tt.send("echo still here\r")
 	tt.waitFor("shell", func(r []string) bool { return r[3] == "still here" && r[4] == "$" })
 }
+
+// paste sends text the way a terminal does when the user pastes it.
+func (tt *terminal) paste(text string) {
+	tt.t.Helper()
+	tt.mu.Lock()
+	bracketed := tt.scr.Modes().BracketedPaste
+	tt.mu.Unlock()
+	if bracketed {
+		text = "\x1b[200~" + text + "\x1b[201~"
+	}
+	tt.send(text)
+}
+
+func TestEndToEndPaste(t *testing.T) {
+	tt := startTerminal(t, 80, 24)
+	tt.waitFor("prompt", func(r []string) bool { return r[1] == "$" })
+
+	// Two spaces in a paste are text, not the NORMAL mode shortcut.
+	tt.send("echo [")
+	tt.paste("  ")
+	tt.send("]\r")
+	tt.waitFor("pasted spaces", func(r []string) bool { return r[1] == "$ echo [  ]" && strings.Contains(r[23], "[INSERT]") })
+
+	// A program that did not ask for paste markers must not receive them.
+	tt.send("clear; cat\r")
+	tt.waitFor("cat", func(r []string) bool { return r[1] == "" || r[1] == "$ clear; cat" && r[2] == "" })
+	tt.paste("one\ntwo\n")
+	tt.waitForText("two")
+	if s := strings.Join(tt.rows(), "\n"); strings.Contains(s, "200~") {
+		t.Errorf("paste markers reached cat:\n%s", s)
+	}
+	tt.send("\x04")
+	tt.waitFor("prompt after cat", func(r []string) bool { return strings.Contains(strings.Join(r, "\n"), "two\n$\n") })
+
+	// Pasted text must not run as commands: q ends the session, s splits.
+	tt.send("  ")
+	tt.waitForText("[NORMAL]")
+	tt.paste("sssq")
+	time.Sleep(500 * time.Millisecond)
+	if r := tt.rows(); !strings.Contains(r[23], "[NORMAL]") || strings.Contains(strings.Join(r, "\n"), "┌") {
+		t.Errorf("paste ran as commands:\n%s", strings.Join(r, "\n"))
+	}
+}

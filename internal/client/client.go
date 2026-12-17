@@ -290,6 +290,7 @@ func (c *Client) overlayOpen() bool {
 func (c *Client) readStdinLoop() error {
 	buf := make([]byte, 4096)
 	var pending []byte
+	var paste *pasteTarget // set between paste markers
 	for {
 		n, err := os.Stdin.Read(buf)
 		if err != nil {
@@ -301,6 +302,22 @@ func (c *Client) readStdinLoop() error {
 
 		pending = append(pending, buf[:n]...)
 		for len(pending) > 0 {
+			if paste != nil {
+				end := bytes.Index(pending, pasteEnd)
+				if end < 0 {
+					keep := len(pending) - partialSuffix(pending, pasteEnd)
+					c.sendPaste(paste, pending[:keep])
+					pending = pending[keep:]
+					break
+				}
+				c.sendPaste(paste, pending[:end])
+				if paste.markers {
+					c.sendPaste(paste, pasteEnd)
+				}
+				paste, pending = nil, pending[end+len(pasteEnd):]
+				continue
+			}
+
 			c.mu.Lock()
 			insert := c.inputHandler.CurrentMode == protocol.ModeInsert
 			c.mu.Unlock()
@@ -312,6 +329,10 @@ func (c *Client) readStdinLoop() error {
 				break
 			}
 			pending = rest
+			if bytes.Equal(token, pasteStart) {
+				paste = c.startPaste(insert)
+				continue
+			}
 			if !insert {
 				token = normalizeArrow(token)
 			}
@@ -319,6 +340,36 @@ func (c *Client) readStdinLoop() error {
 				return nil
 			}
 		}
+	}
+}
+
+// pasteTarget says where pasted text goes. An empty paneID discards it.
+type pasteTarget struct {
+	paneID  string
+	markers bool // the program asked for pastes to be marked
+}
+
+// startPaste begins a paste. Pasted text only ever goes to a pane: treating it
+// as key presses in another mode would run every letter as a command.
+func (c *Client) startPaste(insert bool) *pasteTarget {
+	c.renderMu.Lock()
+	defer c.renderMu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !insert || c.overlayOpen() {
+		return &pasteTarget{}
+	}
+	id := c.lastState.ActivePaneID
+	t := &pasteTarget{paneID: id, markers: c.compositorMgr.WantsPasteMarkers(id)}
+	if t.markers {
+		c.sendPaste(t, pasteStart)
+	}
+	return t
+}
+
+func (c *Client) sendPaste(t *pasteTarget, data []byte) {
+	if t.paneID != "" && len(data) > 0 {
+		c.SendInput(t.paneID, data)
 	}
 }
 

@@ -18,6 +18,10 @@ func TestNextInput(t *testing.T) {
 		{"mouse event inside text", "ab\033[<64;1;1Mcd", true, []string{"ab", "\033[<64;1;1M", "cd"}, ""},
 		{"split mouse event waits", "ab\033[<64;1", true, []string{"ab"}, "\033[<64;1"},
 		{"keys one at a time", "jj\033[A\033OBé\033", false, []string{"j", "j", "\033[A", "\033OB", "é", "\033"}, ""},
+		{"paste marker is separated", "ab\033[200~cd", true, []string{"ab", "\033[200~", "cd"}, ""},
+		{"split paste marker waits", "ab\033[20", true, []string{"ab"}, "\033[20"},
+		{"paste marker in normal mode", "j\033[200~", false, []string{"j", "\033[200~"}, ""},
+		{"escape is not held back", "\033", true, []string{"\033"}, ""},
 		{"alt key", "\033xq", false, []string{"\033x", "q"}, ""},
 	}
 	for _, tt := range tests {

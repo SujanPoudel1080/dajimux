@@ -63,6 +63,8 @@ func (t *TerminalDriver) EnterAltScreen() {
 	// Everything is positioned explicitly, so autowrap could only do harm: text
 	// reaching the last column of the status bar would scroll the whole screen.
 	fmt.Fprint(t.out, "\033[?1049h\033[H\033[2J\033[r\033[?7l")
+	// Have pastes marked, so they are never mistaken for typed commands.
+	fmt.Fprint(t.out, "\033[?2004h")
 	if t.mouseEnable {
 		fmt.Fprint(t.out, "\033[?1000h\033[?1002h\033[?1006h")
 	}

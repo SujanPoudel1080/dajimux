@@ -99,6 +99,13 @@ func (m *CompositorManager) HideCursor() []byte {
 	return []byte("\033[?25l")
 }
 
+// WantsPasteMarkers reports whether the program in a pane asked for pasted text
+// to be marked. The physical terminal always marks it, for the client's own use.
+func (m *CompositorManager) WantsPasteMarkers(paneID string) bool {
+	v := m.views[paneID]
+	return v != nil && v.screen.Modes().BracketedPaste
+}
+
 // layout places each visible pane. Panes that moved or were not visible before
 // are marked for a full redraw.
 func (m *CompositorManager) layout(state protocol.LayoutStatePayload, cols, rows int) {
@@ -157,7 +164,6 @@ func (m *CompositorManager) syncTerminal(b *bytes.Buffer, state protocol.LayoutS
 	}
 	set(m.outer.AppCursor, want.AppCursor, "\033[?1h", "\033[?1l")
 	set(m.outer.AppKeypad, want.AppKeypad, "\033=", "\033>")
-	set(m.outer.BracketedPaste, want.BracketedPaste, "\033[?2004h", "\033[?2004l")
 	if m.outer.CursorShape != want.CursorShape {
 		fmt.Fprintf(b, "\033[%d q", want.CursorShape)
 	}
