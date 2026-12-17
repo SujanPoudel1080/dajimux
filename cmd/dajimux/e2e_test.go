@@ -17,6 +17,9 @@ import (
 // terminal runs the real dajimux binary and shows what a user would see.
 type terminal struct {
 	t    *testing.T
+	bin  string
+	dir  string
+	env  []string
 	ptmx *os.File
 	mu   sync.Mutex
 	scr  *vt.Screen
@@ -49,35 +52,57 @@ func startTerminal(t *testing.T, cols, rows int) *terminal {
 	env := append(os.Environ(),
 		"HOME="+dir, "XDG_RUNTIME_DIR="+dir+"/run", "XDG_DATA_HOME="+dir+"/data", "XDG_CONFIG_HOME="+dir+"/config",
 		"SHELL=/bin/bash", "BASH_SILENCE_DEPRECATION_WARNING=1", "TERM=xterm-256color", "LC_ALL=", "LANG=C.UTF-8")
-	cmd := exec.Command(bin)
-	cmd.Env, cmd.Dir = env, dir
-	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
-	if err != nil {
-		t.Fatal(err)
-	}
 	t.Cleanup(func() {
 		stop := exec.Command(bin, "kill-server")
 		stop.Env = env
 		_ = stop.Run()
+	})
+	tt := &terminal{t: t, bin: bin, dir: dir, env: env}
+	tt.attach(cols, rows)
+	return tt
+}
+
+// attach runs the client in a new terminal of the given size.
+func (tt *terminal) attach(cols, rows int) {
+	tt.t.Helper()
+	cmd := exec.Command(tt.bin)
+	cmd.Env, cmd.Dir = tt.env, tt.dir
+	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
+	if err != nil {
+		tt.t.Fatal(err)
+	}
+	tt.t.Cleanup(func() {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		ptmx.Close()
 	})
 
-	term := &terminal{t: t, ptmx: ptmx, scr: vt.New(cols, rows)}
+	scr := vt.New(cols, rows)
+	tt.mu.Lock()
+	tt.ptmx, tt.scr = ptmx, scr
+	tt.mu.Unlock()
 	go func() {
 		buf := make([]byte, 32*1024)
 		for {
 			n, err := ptmx.Read(buf)
-			term.mu.Lock()
-			_, _ = term.scr.Write(buf[:n])
-			term.mu.Unlock()
+			tt.mu.Lock()
+			_, _ = scr.Write(buf[:n])
+			tt.mu.Unlock()
 			if err != nil {
 				return
 			}
 		}
 	}()
-	return term
+}
+
+func (tt *terminal) resize(cols, rows int) {
+	tt.t.Helper()
+	tt.mu.Lock()
+	tt.scr.Resize(cols, rows)
+	tt.mu.Unlock()
+	if err := pty.Setsize(tt.ptmx, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)}); err != nil {
+		tt.t.Fatal(err)
+	}
 }
 
 func (tt *terminal) send(s string) {
@@ -219,4 +244,37 @@ func TestEndToEndCommandPalette(t *testing.T) {
 	if r := tt.rows(); r[3] != "$" {
 		t.Errorf("palette input reached the shell: %q", r[3])
 	}
+}
+
+func TestEndToEndResizeAndReattach(t *testing.T) {
+	tt := startTerminal(t, 80, 24)
+	tt.waitFor("prompt", func(r []string) bool { return r[1] == "$" })
+	tt.send("seq 1 100 > nums; less nums\r")
+	tt.waitFor("less", func(r []string) bool { return r[1] == "1" && r[21] == "21" })
+
+	framed := func(r []string, last string) bool {
+		n := len(r)
+		return strings.Contains(r[0], "dajimux:main") && r[1] == "1" && r[n-3] == last && strings.Contains(r[n-1], "INSERT")
+	}
+	tt.resize(120, 40)
+	tt.waitFor("less to grow", func(r []string) bool { return framed(r, "37") })
+	tt.resize(60, 15)
+	tt.waitFor("less to shrink", func(r []string) bool { return framed(r, "12") })
+	for i := 0; i < 10; i++ { // dragging a window edge sends a burst of resizes
+		tt.resize(70+i, 20+i)
+	}
+	tt.waitFor("less to settle", func(r []string) bool { return framed(r, "26") })
+
+	// Detach and come back in a terminal of another size. The first space of the
+	// double tap reaches less, which pages down.
+	tt.send("  ")
+	tt.waitForText("[NORMAL]")
+	tt.send("d")
+	tt.waitForText("detached from session")
+	tt.attach(100, 30)
+	tt.waitFor("less after reattaching", func(r []string) bool { return strings.Contains(r[0], "dajimux:main") && r[1] == "27" && r[27] == "53" })
+	tt.send("iq")
+	tt.waitFor("shell to return", func(r []string) bool { return r[1] == "$ seq 1 100 > nums; less nums" && r[2] == "$" })
+	tt.send("echo still here\r")
+	tt.waitFor("shell", func(r []string) bool { return r[3] == "still here" && r[4] == "$" })
 }
