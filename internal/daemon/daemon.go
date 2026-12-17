@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/SujanPoudel1080/dajimux/internal/config"
@@ -20,6 +21,7 @@ type Daemon struct {
 	mu               sync.RWMutex
 	SocketPath       string
 	listener         net.Listener
+	socketFile       os.FileInfo // identifies the socket this daemon created
 	Sessions         map[string]*Session
 	DefaultSession   string
 	Config           *config.Config
@@ -38,15 +40,27 @@ type clientEntry struct {
 
 // DefaultSocketPath returns the standard socket location for the current user.
 func DefaultSocketPath() string {
-	if xdg := os.Getenv("XDG_RUNTIME_DIR"); xdg != "" {
+	if xdg := os.Getenv("XDG_RUNTIME_DIR"); xdg != "" && ownedByUser(xdg) {
 		dir := filepath.Join(xdg, "dajimux")
-		_ = os.MkdirAll(dir, 0700)
-		return filepath.Join(dir, "daemon.sock")
+		if err := os.MkdirAll(dir, 0700); err == nil {
+			return filepath.Join(dir, "daemon.sock")
+		}
 	}
 	uid := os.Getuid()
 	dir := filepath.Join(os.TempDir(), fmt.Sprintf("dajimux-%d", uid))
 	_ = os.MkdirAll(dir, 0700)
 	return filepath.Join(dir, "daemon.sock")
+}
+
+// ownedByUser reports whether dir exists and belongs to the current user. After
+// su or sudo, XDG_RUNTIME_DIR can still name the previous user's directory.
+func ownedByUser(dir string) bool {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && int(st.Uid) == os.Getuid()
 }
 
 // NewDaemon initializes a daemon server with default configuration.
@@ -86,12 +100,9 @@ func (d *Daemon) Start() error {
 		_ = os.Remove(d.SocketPath)
 	}
 
-	listener, err := net.Listen("unix", d.SocketPath)
-	if err != nil {
+	if err := d.listen(); err != nil {
 		return fmt.Errorf("listen on unix socket %s: %w", d.SocketPath, err)
 	}
-	_ = os.Chmod(d.SocketPath, 0600)
-	d.listener = listener
 
 	// Ensure default session exists
 	if _, err := d.GetOrCreateSession(d.DefaultSession, 80, 24); err != nil {
@@ -101,16 +112,81 @@ func (d *Daemon) Start() error {
 	return nil
 }
 
+// listen creates the socket and makes it the one AcceptLoop serves.
+func (d *Daemon) listen() error {
+	listener, err := net.Listen("unix", d.SocketPath)
+	if err != nil {
+		return err
+	}
+	// Closing must not delete by path: the file there may be a newer socket.
+	listener.(*net.UnixListener).SetUnlinkOnClose(false)
+	_ = os.Chmod(d.SocketPath, 0600)
+	info, err := os.Stat(d.SocketPath)
+	if err != nil {
+		_ = listener.Close()
+		return err
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.isClosing {
+		_ = listener.Close()
+		_ = os.Remove(d.SocketPath)
+		return net.ErrClosed
+	}
+	if d.listener != nil {
+		_ = d.listener.Close()
+	}
+	d.listener, d.socketFile = listener, info
+	return nil
+}
+
+// socketCheckInterval is how often the daemon checks that its socket exists.
+const socketCheckInterval = 500 * time.Millisecond
+
+// keepSocket recreates the socket if it disappears. On Linux, systemd deletes
+// /run/user/<uid> when the user's last login session ends. The daemon outlives
+// that, and without its socket the sessions could never be attached again.
+func (d *Daemon) keepSocket(stop <-chan struct{}) {
+	ticker := time.NewTicker(socketCheckInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+		}
+		if _, err := os.Lstat(d.SocketPath); !os.IsNotExist(err) {
+			continue
+		}
+		// Fails until the user logs in again and the directory is back.
+		if err := os.MkdirAll(filepath.Dir(d.SocketPath), 0700); err == nil {
+			_ = d.listen()
+		}
+	}
+}
+
 // AcceptLoop continuously accepts and handles incoming client connections.
 func (d *Daemon) AcceptLoop() error {
+	stop := make(chan struct{})
+	defer close(stop)
+	go d.keepSocket(stop)
+
 	for {
-		conn, err := d.listener.Accept()
+		d.mu.RLock()
+		listener := d.listener
+		d.mu.RUnlock()
+
+		conn, err := listener.Accept()
 		if err != nil {
 			d.mu.RLock()
-			closing := d.isClosing
+			closing, replaced := d.isClosing, d.listener != listener
 			d.mu.RUnlock()
 			if closing {
 				return nil
+			}
+			if replaced {
+				continue
 			}
 			return err
 		}
@@ -431,12 +507,14 @@ func (d *Daemon) Stop() {
 	// Automatically persist state on stop
 	_ = d.SaveState("")
 
+	d.mu.Lock()
 	if d.listener != nil {
 		_ = d.listener.Close()
 	}
-	_ = os.Remove(d.SocketPath)
-
-	d.mu.Lock()
+	// Leave the path alone if another daemon has since put its socket there.
+	if info, err := os.Stat(d.SocketPath); err == nil && d.socketFile != nil && os.SameFile(info, d.socketFile) {
+		_ = os.Remove(d.SocketPath)
+	}
 	sessions := make([]*Session, 0, len(d.Sessions))
 	for _, sess := range d.Sessions {
 		sessions = append(sessions, sess)

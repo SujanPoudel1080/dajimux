@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"runtime"
 	"time"
 
 	"github.com/SujanPoudel1080/dajimux/internal/daemon"
@@ -101,6 +102,9 @@ func runServiceCmd(args []string) {
 			os.Exit(1)
 		}
 		fmt.Printf("dajimux daemon service installed successfully:\n  %s\n", path)
+		if runtime.GOOS == "linux" {
+			fmt.Println("systemd stops user services when you log out. To keep sessions running, also run:\n  loginctl enable-linger")
+		}
 	case "status":
 		status, err := mgr.Status()
 		if err != nil {
