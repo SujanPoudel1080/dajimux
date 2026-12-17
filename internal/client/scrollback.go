@@ -1,13 +1,17 @@
 package client
 
 import (
+	"bytes"
 	"fmt"
 	"strings"
+
+	"github.com/SujanPoudel1080/dajimux/internal/vt"
 )
 
 // ScrollbackViewer manages the scrollback buffer viewport, navigation, and rendering.
 type ScrollbackViewer struct {
 	lines  []string
+	open   bool
 	offset int
 	toast  string
 }
@@ -20,18 +24,20 @@ func NewScrollbackViewer() *ScrollbackViewer {
 // SetLines updates the buffer lines and resets the offset to the bottom.
 func (s *ScrollbackViewer) SetLines(lines []string) {
 	s.lines = lines
+	s.open = true
 	s.offset = 0
 	s.toast = ""
 }
 
-// Active returns true if there is an active scrollback buffer loaded.
+// Active returns true while the viewer is showing a buffer, even an empty one.
 func (s *ScrollbackViewer) Active() bool {
-	return len(s.lines) > 0
+	return s.open
 }
 
 // Clear resets the scrollback state.
 func (s *ScrollbackViewer) Clear() {
 	s.lines = nil
+	s.open = false
 	s.offset = 0
 	s.toast = ""
 }
@@ -119,7 +125,19 @@ func (s *ScrollbackViewer) VisibleText(rows int) (string, int) {
 	if startIdx >= endIdx {
 		return "", 0
 	}
-	return strings.Join(s.lines[startIdx:endIdx], "\n"), endIdx - startIdx
+	plain := make([]string, 0, endIdx-startIdx)
+	for _, line := range s.lines[startIdx:endIdx] {
+		plain = append(plain, lineScreen(line, max(len(line), 1)).Text(0))
+	}
+	return strings.Join(plain, "\n"), endIdx - startIdx
+}
+
+// lineScreen interprets a captured line, which still contains the program's
+// escape sequences, on a screen one row high.
+func lineScreen(line string, width int) *vt.Screen {
+	scr := vt.New(width, 1)
+	_, _ = scr.Write([]byte("\033[?7l" + line))
+	return scr
 }
 
 // Render returns the ANSI escape sequence to draw the scrollback viewport.
@@ -148,11 +166,13 @@ func (s *ScrollbackViewer) Render(cols, rows int) string {
 	// Render lines in the viewport
 	row := 2
 	for i := startIdx; i < endIdx && row < rows; i++ {
-		line := s.lines[i]
-		if len(line) > cols {
-			line = line[:cols]
-		}
-		b.WriteString(fmt.Sprintf("\033[%d;1H\033[2K%s", row, line))
+		var line bytes.Buffer
+		var style vt.Style
+		vt.AppendCells(&line, lineScreen(s.lines[i], cols).Row(0), &style, func(col int) string {
+			return fmt.Sprintf("\033[%d;%dH", row, col+1)
+		})
+		vt.ResetStyle(&line, &style)
+		b.WriteString(fmt.Sprintf("\033[%d;1H\033[2K%s", row, line.String()))
 		row++
 	}
 	// Clear any remaining lines in viewport
@@ -170,10 +190,9 @@ func (s *ScrollbackViewer) Render(cols, rows int) string {
 	}
 
 	b.WriteString(fmt.Sprintf("\033[%d;1H%s", rows, bannerBg))
+	status = vt.Truncate(status, cols)
 	b.WriteString(status)
-	if cols > len(status) {
-		b.WriteString(strings.Repeat(" ", cols-len(status)))
-	}
+	b.WriteString(strings.Repeat(" ", max(cols-vt.StringWidth(status), 0)))
 	b.WriteString("\033[0m")
 
 	b.WriteString("\0338") // Restore cursor

@@ -27,7 +27,7 @@ func TestChromeRendererOutput(t *testing.T) {
 		},
 	}
 
-	out, sizeChanged := renderer.Render(state, 80, 24, false, "", nil)
+	out, sizeChanged := renderer.Render(state, 80, 24, false, "")
 	if !sizeChanged {
 		t.Errorf("expected sizeChanged to be true on first render")
 	}

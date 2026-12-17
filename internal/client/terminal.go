@@ -60,7 +60,11 @@ func (t *TerminalDriver) EnterAltScreen() {
 	if t.out == nil {
 		return
 	}
-	fmt.Fprint(t.out, "\033[?1049h\033[H\033[2J\033[r")
+	// Everything is positioned explicitly, so autowrap could only do harm: text
+	// reaching the last column of the status bar would scroll the whole screen.
+	fmt.Fprint(t.out, "\033[?1049h\033[H\033[2J\033[r\033[?7l")
+	// Have pastes marked, so they are never mistaken for typed commands.
+	fmt.Fprint(t.out, "\033[?2004h")
 	if t.mouseEnable {
 		fmt.Fprint(t.out, "\033[?1000h\033[?1002h\033[?1006h")
 	}
@@ -89,8 +93,9 @@ func (t *TerminalDriver) Restore() {
 	}
 	if out != nil {
 		t.mu.Lock()
-		// Disable mouse tracking, reset keypad to numeric mode, reset scroll margins, exit alt screen
-		fmt.Fprint(out, "\033[?1006l\033[?1002l\033[?1000l\033>\033[r\033[?1049l\033[?25h")
+		// Disable mouse tracking and bracketed paste, reset cursor keys, keypad, cursor
+		// shape, autowrap and scroll margins, exit alt screen
+		fmt.Fprint(out, "\033[?1006l\033[?1002l\033[?1000l\033[?2004l\033[?1l\033>\033[0 q\033[?7h\033[0m\033[r\033[?1049l\033[?25h")
 		t.mu.Unlock()
 	}
 }

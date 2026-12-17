@@ -8,8 +8,10 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/SujanPoudel1080/dajimux/internal/bsp"
+	"github.com/SujanPoudel1080/dajimux/internal/vt"
 	"github.com/creack/pty"
 )
 
@@ -29,7 +31,12 @@ type Pane struct {
 	scrollback  []string
 	maxLines    int
 	isClosed      bool
-	listeners     map[chan []byte]struct{}
+	screen        *vt.Screen // what the program has drawn, for attaching clients
+	newTitle      string     // title set by the output being processed
+	written       int64      // total bytes ever output; rawBuffer holds the tail
+	watchers      map[chan<- struct{}]struct{}
+	input         *inputQueue
+	readDone      chan struct{}
 	onExit        func(paneID string)
 	onTitleChange func(paneID, newTitle string)
 }
@@ -44,15 +51,27 @@ func NewPaneWithConfig(id, title string, maxLines int) *Pane {
 	if maxLines <= 0 {
 		maxLines = 2000
 	}
-	return &Pane{
+	p := &Pane{
 		ID:          id,
 		Title:       title,
-		maxRawBytes: 256 * 1024, // 256KB raw ANSI history for replay on attach
+		maxRawBytes: 256 * 1024, // recent output, for clients that fall slightly behind
 		rawBuffer:   make([]byte, 0, 8192),
 		maxLines:    maxLines,
 		scrollback:  make([]string, 0, 500),
-		listeners:   make(map[chan []byte]struct{}),
+		watchers:    make(map[chan<- struct{}]struct{}),
+		screen:      vt.New(80, 24),
+		input:       newInputQueue(),
+		readDone:    make(chan struct{}),
 	}
+	// Queries are answered here rather than by clients, so a program gets
+	// exactly one reply however many clients are attached.
+	p.screen.Reply = func(b []byte) { _ = p.input.push(b) }
+	p.screen.Pass = func(b []byte) {
+		if t := extractOSCTitle(b); t != "" {
+			p.newTitle = t
+		}
+	}
+	return p
 }
 
 // SetOnExit sets a callback to execute when the child process terminates.
@@ -139,13 +158,20 @@ func (p *Pane) StartWithCwd(shellPath string, cols, rows int, env []string, cwd 
 
 	p.PTY = ptmx
 	p.Cmd = cmd
+	p.screen.Resize(cols, rows)
 
-	// Stream PTY output into raw replay buffer and registered listeners
 	go p.readLoop()
+	go p.input.drainTo(ptmx)
 
 	// Supervise process exit
 	go func() {
 		_ = cmd.Wait()
+		// Output written just before exit may still be in the PTY. Background
+		// jobs can hold it open, so do not wait for end of file forever.
+		select {
+		case <-p.readDone:
+		case <-time.After(250 * time.Millisecond):
+		}
 		p.Close()
 		p.mu.RLock()
 		exitCb := p.onExit
@@ -158,9 +184,10 @@ func (p *Pane) StartWithCwd(shellPath string, cols, rows int, env []string, cwd 
 	return nil
 }
 
-// readLoop reads raw stdout from master PTY and broadcasts to listeners.
+// readLoop reads raw stdout from master PTY and wakes watching clients.
 func (p *Pane) readLoop() {
-	buf := make([]byte, 4096)
+	defer close(p.readDone)
+	buf := make([]byte, 32*1024)
 	lineBuf := strings.Builder{}
 
 	for {
@@ -178,23 +205,24 @@ func (p *Pane) readLoop() {
 			copy(chunk, buf[:n])
 
 			p.mu.Lock()
-			// Append to raw ANSI replay buffer
+			p.newTitle = ""
+			_, _ = p.screen.Write(chunk)
+			newTitle := p.newTitle
 			p.rawBuffer = append(p.rawBuffer, chunk...)
 			if len(p.rawBuffer) > p.maxRawBytes {
 				p.rawBuffer = p.rawBuffer[len(p.rawBuffer)-p.maxRawBytes:]
 			}
-
-			// Broadcast to all active attached client listeners
-			for ch := range p.listeners {
+			p.written += int64(n)
+			for ch := range p.watchers {
 				select {
-				case ch <- chunk:
-				default:
+				case ch <- struct{}{}:
+				default: // a wake-up is already pending
 				}
 			}
 			p.mu.Unlock()
 
 			// Check for dynamic title change via OSC sequence (OSC 0 / OSC 2)
-			if newTitle := extractOSCTitle(chunk); newTitle != "" {
+			if newTitle != "" {
 				p.mu.Lock()
 				var cb func(string, string)
 				if p.Title != newTitle {
@@ -227,27 +255,45 @@ func (p *Pane) readLoop() {
 	}
 }
 
-// AddListener registers a channel to receive real-time PTY chunks.
-func (p *Pane) AddListener(ch chan []byte) {
+// Watch arranges for ch to be signalled after new output. Sends never block, so
+// ch should have a buffer of one.
+func (p *Pane) Watch(ch chan<- struct{}) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.listeners[ch] = struct{}{}
+	p.watchers[ch] = struct{}{}
 }
 
-// RemoveListener unregisters a channel.
-func (p *Pane) RemoveListener(ch chan []byte) {
+// Unwatch stops signalling ch.
+func (p *Pane) Unwatch(ch chan<- struct{}) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	delete(p.listeners, ch)
+	delete(p.watchers, ch)
 }
 
-// GetRawBuffer returns a copy of the recent ANSI output history.
-func (p *Pane) GetRawBuffer() []byte {
+// paneOutput is a piece of a pane's output stream.
+type paneOutput struct {
+	data       []byte
+	reset      bool  // data redraws the whole screen and replaces earlier output
+	next       int64 // position to continue reading from
+	cols, rows int   // pane size the data was drawn for
+}
+
+// ReadFrom returns the output after position pos. When pos is negative, or so
+// old that the output is no longer kept, it returns a redraw of the screen.
+func (p *Pane) ReadFrom(pos int64) paneOutput {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	res := make([]byte, len(p.rawBuffer))
-	copy(res, p.rawBuffer)
-	return res
+
+	out := paneOutput{next: p.written}
+	out.cols, out.rows = p.screen.Size()
+	behind := p.written - pos
+	if pos < 0 || behind > int64(len(p.rawBuffer)) {
+		out.reset = true
+		out.data = p.screen.Dump()
+		return out
+	}
+	out.data = append([]byte(nil), p.rawBuffer[int64(len(p.rawBuffer))-behind:]...)
+	return out
 }
 
 func (p *Pane) appendScrollback(line string) {
@@ -277,14 +323,20 @@ func (p *Pane) CaptureLastLines(n int) []string {
 	return res
 }
 
-// Write writes raw bytes directly to the PTY master.
+// Write queues input for the program. It does not wait for the program to read
+// it: the kernel's PTY buffer is only a few kilobytes, and blocking here while a
+// program is busy would freeze the client and deadlock against readLoop.
 func (p *Pane) Write(data []byte) (int, error) {
 	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.isClosed || p.PTY == nil {
+	closed := p.isClosed || p.PTY == nil
+	p.mu.RUnlock()
+	if closed {
 		return 0, fmt.Errorf("pane %s is closed", p.ID)
 	}
-	return p.PTY.Write(data)
+	if err := p.input.push(data); err != nil {
+		return 0, fmt.Errorf("pane %s: %w", p.ID, err)
+	}
+	return len(data), nil
 }
 
 // Resize updates the terminal dimensions and sends SIGWINCH to the child process.
@@ -301,6 +353,11 @@ func (p *Pane) Resize(cols, rows int) error {
 
 	p.Bounds.W = cols
 	p.Bounds.H = rows
+
+	if w, h := p.screen.Size(); w == cols && h == rows {
+		return nil
+	}
+	p.screen.Resize(cols, rows)
 
 	if p.isClosed || p.PTY == nil {
 		return nil
@@ -320,6 +377,7 @@ func (p *Pane) Close() error {
 		return nil
 	}
 	p.isClosed = true
+	p.input.close()
 
 	if p.Cmd != nil && p.Cmd.Process != nil && p.Cmd.Process.Pid > 0 {
 		pid := p.Cmd.Process.Pid
@@ -433,9 +491,7 @@ func extractOSCTitle(chunk []byte) string {
 					}
 				}
 				cleaned := strings.TrimSpace(b.String())
-				if len(cleaned) > 64 {
-					cleaned = cleaned[:64]
-				}
+				cleaned = vt.Truncate(cleaned, 64)
 				if cleaned != "" {
 					return cleaned
 				}

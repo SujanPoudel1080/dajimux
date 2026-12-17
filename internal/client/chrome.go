@@ -7,6 +7,7 @@ import (
 	"github.com/SujanPoudel1080/dajimux/internal/config"
 	"github.com/SujanPoudel1080/dajimux/internal/protocol"
 	"github.com/SujanPoudel1080/dajimux/internal/sysstats"
+	"github.com/SujanPoudel1080/dajimux/internal/vt"
 )
 
 // ChromeRenderer handles drawing the top tab bar, pane borders, and bottom status bar.
@@ -42,7 +43,6 @@ func (r *ChromeRenderer) Render(
 	cols, rows int,
 	inPrefix bool,
 	leaderHint string,
-	compositors map[string]*ANSICompositor,
 ) (string, bool) {
 	sizeChanged := cols != r.lastRenderedCols || rows != r.lastRenderedRows
 	r.lastRenderedCols = cols
@@ -194,32 +194,10 @@ func (r *ChromeRenderer) Render(
 		footerText = fmt.Sprintf(" [INSERT] %s | Click to Focus | Drag Borders to Resize%s", leaderHint, agentTelemetry)
 	}
 
+	footerText = vt.Truncate(footerText, cols)
 	b.WriteString(footerText)
-	if cols > len(footerText) {
-		b.WriteString(strings.Repeat(" ", cols-len(footerText)))
-	}
+	b.WriteString(strings.Repeat(" ", max(cols-vt.StringWidth(footerText), 0)))
 	b.WriteString("\033[0m")
-
-	// Position hardware cursor inside active pane viewport
-	activeY := 2
-	activeX := 1
-	hasBorders := len(state.Panes) > 1 && !state.IsMonocle
-	for _, p := range state.Panes {
-		if p.IsActive {
-			if comp, ok := compositors[p.ID]; ok && comp != nil {
-				activeY = comp.curRow + comp.offY - 1
-				activeX = comp.curCol + comp.offX - 1
-			} else if hasBorders {
-				activeY = p.Y + 2
-				activeX = p.X + 2
-			} else {
-				activeY = p.Y + 1
-				activeX = p.X + 1
-			}
-			break
-		}
-	}
-	b.WriteString(fmt.Sprintf("\033[%d;%dH", activeY, activeX))
 
 	return b.String(), sizeChanged
 }
@@ -286,10 +264,14 @@ func (r *ChromeRenderer) RenderTopStats(state protocol.LayoutStatePayload, cols 
 		return ""
 	}
 
+	// The text is right-aligned, so blank what a longer previous value left behind.
+	pad := min(8, startCol-printedHeaderLen-1)
+
 	var b strings.Builder
 	b.WriteString("\0337") // Save hardware cursor
-	b.WriteString(fmt.Sprintf("\033[1;%dH", startCol))
+	b.WriteString(fmt.Sprintf("\033[1;%dH", startCol-pad))
 	b.WriteString(headerBg + headerFg)
+	b.WriteString(strings.Repeat(" ", pad))
 	b.WriteString(statsANSI + " ")
 	b.WriteString("\033[1m\033[38;5;51m" + layoutBadge + "\033[0m")
 	b.WriteString("\0338") // Restore hardware cursor

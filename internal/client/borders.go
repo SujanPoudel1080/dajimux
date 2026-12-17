@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/SujanPoudel1080/dajimux/internal/protocol"
+	"github.com/SujanPoudel1080/dajimux/internal/vt"
 )
 
 // RenderBorders generates ANSI strings to draw pane frames, titles, and agent status badges with default colors.
@@ -43,11 +44,9 @@ func RenderBordersWithTheme(panes []protocol.PaneInfo, cols, rows int, isMonocle
 		if p.AgentBadge != "" {
 			titleStr = fmt.Sprintf(" %s | %s ", p.Title, p.AgentBadge)
 		}
-		if len(titleStr) > p.W-4 {
-			titleStr = titleStr[:p.W-4]
-		}
+		titleStr = vt.Truncate(titleStr, p.W-4)
 
-		topDashes := p.W - 2 - len(titleStr)
+		topDashes := p.W - 2 - vt.StringWidth(titleStr)
 		if topDashes < 0 {
 			topDashes = 0
 		}

@@ -157,6 +157,11 @@ type LayoutStatePayload struct {
 type FrameUpdatePayload struct {
 	PaneID string `json:"pane_id,omitempty"`
 	ANSI   []byte `json:"ansi"`
+	// Reset marks ANSI as a redraw of the whole pane rather than new output.
+	Reset bool `json:"reset,omitempty"`
+	// Cols and Rows are the pane size ANSI was drawn for.
+	Cols int `json:"cols,omitempty"`
+	Rows int `json:"rows,omitempty"`
 }
 
 // AgentStatusPayload updates an agent's status indicator.

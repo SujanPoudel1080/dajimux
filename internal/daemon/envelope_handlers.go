@@ -46,7 +46,12 @@ func (d *Daemon) handleAttachMsg(conn net.Conn, writer *protocol.EnvelopeWriter,
 	})
 
 	// Forward PTY output from active pane to this client
-	go d.streamPaneOutput(writer, session)
+	go newPaneStreamer(writer, session, func() bool {
+		d.mu.RLock()
+		defer d.mu.RUnlock()
+		_, attached := d.clients[conn]
+		return attached
+	}).run()
 	return session, nil
 }
 
