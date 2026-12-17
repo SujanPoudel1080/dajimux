@@ -160,6 +160,22 @@ func (s *ServiceManager) linuxUnitPath() (string, error) {
 	return filepath.Join(home, ".config", "systemd", "user", "dajimux.service"), nil
 }
 
+// unitEscaper quotes a path for use inside double quotes in a unit file.
+var unitEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`, `%`, `%%`)
+
+// systemctl runs a command against the user's systemd instance and includes its
+// message in the error.
+func systemctl(args ...string) error {
+	out, err := exec.Command("systemctl", append([]string{"--user"}, args...)...).CombinedOutput()
+	if err == nil {
+		return nil
+	}
+	if msg := strings.TrimSpace(string(out)); msg != "" {
+		return fmt.Errorf("systemctl --user %s: %s", strings.Join(args, " "), msg)
+	}
+	return fmt.Errorf("systemctl --user %s: %w", strings.Join(args, " "), err)
+}
+
 func (s *ServiceManager) installLinux() (string, error) {
 	unitPath, err := s.linuxUnitPath()
 	if err != nil {
@@ -177,21 +193,25 @@ Documentation=https://github.com/SujanPoudel1080/dajimux
 
 [Service]
 Type=simple
-ExecStart=%s daemon
+ExecStart="%s" daemon
 Restart=on-failure
 RestartSec=3s
 
 [Install]
 WantedBy=default.target
-`, s.BinaryPath)
+`, unitEscaper.Replace(s.BinaryPath))
 
 	if err := os.WriteFile(unitPath, []byte(unitContent), 0644); err != nil {
 		return "", fmt.Errorf("write systemd unit: %w", err)
 	}
 
 	// Reload systemd user daemon and enable service
-	_ = exec.Command("systemctl", "--user", "daemon-reload").Run()
-	_ = exec.Command("systemctl", "--user", "enable", "--now", "dajimux").Run()
+	if err := systemctl("daemon-reload"); err != nil {
+		return "", fmt.Errorf("wrote %s, but could not load it: %w", unitPath, err)
+	}
+	if err := systemctl("enable", "--now", "dajimux"); err != nil {
+		return "", fmt.Errorf("wrote %s, but could not start it: %w", unitPath, err)
+	}
 
 	return unitPath, nil
 }
