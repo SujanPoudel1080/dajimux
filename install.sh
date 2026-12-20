@@ -129,7 +129,7 @@ get_latest_version() {
     fi
 
     if [ -z "${latest:-}" ]; then
-        latest="v0.2.3"
+        latest="v0.2.4"
     fi
     echo "$latest"
 }

@@ -1,6 +1,6 @@
 # Maintainer: Sujan Poudel <sujanpoudel1080@gmail.com>
 pkgname=dajimux-bin
-pkgver=0.2.3
+pkgver=0.2.4
 pkgrel=1
 pkgdesc="Modern terminal multiplexer & agent mesh with Vim-modal ergonomics and BSP tiling (prebuilt binary)"
 arch=('x86_64' 'aarch64')
@@ -11,8 +11,8 @@ conflicts=('dajimux')
 options=('!strip' '!debug')
 source_x86_64=("dajimux-$pkgver-x86_64.tar.gz::$url/releases/download/v$pkgver/dajimux_${pkgver}_linux_amd64.tar.gz")
 source_aarch64=("dajimux-$pkgver-aarch64.tar.gz::$url/releases/download/v$pkgver/dajimux_${pkgver}_linux_arm64.tar.gz")
-sha256sums_x86_64=('3f406b710232db89953fb75a184d63b2be6d16ad8ba8d3eab7d0d4a2fe6b02a3')
-sha256sums_aarch64=('869ae5946b8e142ad1532cded24c854d4d0adbe1e1d3a9465e6e31c7e90e8759')
+sha256sums_x86_64=('843c3ef089fd949c1b9936e8fd60a8ae6ed1d50867541e8e4442896c74ea7556')
+sha256sums_aarch64=('118b2439218696a8abda88a8047dda0374778bd065b8b5b94782b0c968a068c0')
 
 build() {
     ./dajimux completion bash > dajimux.bash

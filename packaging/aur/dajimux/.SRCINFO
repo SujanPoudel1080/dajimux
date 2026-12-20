@@ -1,6 +1,6 @@
 pkgbase = dajimux
 	pkgdesc = Modern terminal multiplexer & agent mesh with Vim-modal ergonomics and BSP tiling
-	pkgver = 0.2.3
+	pkgver = 0.2.4
 	pkgrel = 1
 	url = https://github.com/SujanPoudel1080/dajimux
 	arch = x86_64
@@ -10,7 +10,7 @@ pkgbase = dajimux
 	depends = glibc
 	conflicts = dajimux-bin
 	options = !debug
-	source = dajimux-0.2.3.tar.gz::https://github.com/SujanPoudel1080/dajimux/archive/refs/tags/v0.2.3.tar.gz
-	sha256sums = 73b38fff0278c898fb8e9b3ee1ff4fb58ef81033bb6d696af1483888f38aa856
+	source = dajimux-0.2.4.tar.gz::https://github.com/SujanPoudel1080/dajimux/archive/refs/tags/v0.2.4.tar.gz
+	sha256sums = f6963bb07daf1ce2b0619d6a6a2abd985210f193ce2a93bb716484759d345145
 
 pkgname = dajimux
