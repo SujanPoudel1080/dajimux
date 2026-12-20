@@ -25,7 +25,8 @@ build() {
 
 check() {
     cd "$pkgname-$pkgver"
-    go test ./...
+    # -short skips the end-to-end tests, which need a terminal, less and vim.
+    go test -short ./...
 }
 
 package() {
