@@ -88,7 +88,7 @@ scripts/update_aur.sh 0.2.4
 ```bash
 git clone ssh://aur@aur.archlinux.org/dajimux-bin.git aur-dajimux-bin
 cp packaging/aur/dajimux-bin/{PKGBUILD,.SRCINFO} aur-dajimux-bin/
-cd aur-dajimux-bin && git add PKGBUILD .SRCINFO && git commit -m "Initial import: 0.2.3" && git push
+cd aur-dajimux-bin && git add PKGBUILD .SRCINFO && git commit -m "Initial import: 0.2.4" && git push
 ```
 
 Repeat with `dajimux.git` for the source package. Later releases: run the bump script, copy both files across, commit and push.

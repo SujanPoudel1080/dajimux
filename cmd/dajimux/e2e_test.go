@@ -248,6 +248,9 @@ func TestEndToEndCommandPalette(t *testing.T) {
 
 func TestEndToEndResizeAndReattach(t *testing.T) {
 	tt := startTerminal(t, 80, 24)
+	if !has(t, "less") {
+		t.Skip("less is not installed")
+	}
 	tt.waitFor("prompt", func(r []string) bool { return r[1] == "$" })
 	tt.send("seq 1 100 > nums; less nums\r")
 	tt.waitFor("less", func(r []string) bool { return r[1] == "1" && r[21] == "21" })
