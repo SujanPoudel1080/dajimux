@@ -3,6 +3,8 @@ package main
 import (
 	"fmt"
 	"os"
+
+	"github.com/SujanPoudel1080/dajimux/internal/peer"
 )
 
 var (
@@ -12,6 +14,7 @@ var (
 )
 
 func main() {
+	peer.Version = version
 	if len(os.Args) < 2 {
 		runDefaultClient("main")
 		return
