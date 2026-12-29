@@ -18,6 +18,10 @@ func TestPeerHandshakeSuccess(t *testing.T) {
 
 	tunnelConnected := make(chan string, 1)
 
+	old := Version
+	Version = "9.8.7"
+	defer func() { Version = old }()
+
 	server := NewServer("127.0.0.1:0", token, serverNode, func(peerNode string, conn net.Conn) {
 		tunnelConnected <- peerNode
 		// Read a message from client
@@ -48,6 +52,9 @@ func TestPeerHandshakeSuccess(t *testing.T) {
 
 	if hs.NodeName != serverNode {
 		t.Fatalf("expected remote node name %q, got %q", serverNode, hs.NodeName)
+	}
+	if hs.Version != "9.8.7" {
+		t.Fatalf("expected remote version %q, got %q", "9.8.7", hs.Version)
 	}
 
 	select {

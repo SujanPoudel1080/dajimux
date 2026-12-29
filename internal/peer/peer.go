@@ -20,6 +20,10 @@ type Handshake struct {
 	Version  string `json:"version"`
 }
 
+// Version is the dajimux version sent in handshakes. The command sets it
+// from the build version at startup.
+var Version = "dev"
+
 // ErrNoToken is returned when a server is asked to listen without a token.
 // A peer tunnel grants full control of the local daemon (it can type into
 // and read every pane), so an unauthenticated listener is never allowed.
@@ -144,7 +148,7 @@ func (s *Server) handlePeer(conn net.Conn) {
 	// Ack handshake
 	respData, _ := json.Marshal(Handshake{
 		NodeName: s.NodeName,
-		Version:  "0.1.0",
+		Version:  Version,
 	})
 	if err := protocol.WriteEnvelope(conn, protocol.Envelope{
 		Type:    protocol.MsgAttach,
@@ -247,7 +251,7 @@ func (c *Client) Connect() (net.Conn, *Handshake, error) {
 	hsData, _ := json.Marshal(Handshake{
 		NodeName: c.NodeName,
 		Token:    c.Token,
-		Version:  "0.1.0",
+		Version:  Version,
 	})
 
 	if err := protocol.WriteEnvelope(conn, protocol.Envelope{
